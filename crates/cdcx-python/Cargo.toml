@@ -1,0 +1,21 @@
+[package]
+name = "cdcx-python"
+description = "Python bindings for cdcx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_cdcx"
+crate-type = ["cdylib"]
+
+[dependencies]
+cdcx.workspace = true
+pyo3 = { workspace = true, features = ["extension-module", "abi3-py311"] }
+pyo3-arrow.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,76 @@
+## Project Context
+- **Purpose**: cdcx reads change data capture (CDC) streams from Postgres, MySQL and Spanner and returns them as
+  Arrow record batches. It is a bounded reader only: the caller gives a start position and a stop position, and
+  stores the position itself. State belongs to the caller (dlt). For Postgres, cdcx also reads a table snapshot
+  through the same decoder, so snapshot and change batches share one schema; the caller decides when to take it.
+- **Tech Stack**: Rust (stable), arrow-rs, PyO3 with maturin and pyo3-arrow for the Python package. Database
+  connections on the ecosystem's foundation crates.
+- **Start here**: read `docs/adr/` before any work. It holds the decisions made so far and why.
+
+## Commands You Can Use
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. The integration tests start their
+  own database containers with testcontainers, so Docker must be running; when its socket is not at
+  `/var/run/docker.sock` (OrbStack, colima), set `DOCKER_HOST` (for OrbStack: `unix://$HOME/.orbstack/run/docker.sock`).
+- Python package: `uv venv .venv && uv pip install --python .venv maturin pyarrow pytest testcontainers
+  "ruff>=0.17,<0.18" "ty>=1.4,<1.5"`, then `cd crates/cdcx-python && VIRTUAL_ENV=../../.venv
+  ../../.venv/bin/maturin develop`, then `.venv/bin/python -m pytest crates/cdcx-python/tests`.
+- Python lint, format and type check, from `crates/cdcx-python`: `../../.venv/bin/ruff check --fix`,
+  `../../.venv/bin/ruff format`, `../../.venv/bin/ty check`.
+
+## Design Rules
+- **Bounded and stateless**: `read(start, stop)` returns the changes between two positions and ends. No state store,
+  no scheduling, no background process that outlives a read. A snapshot is a bounded read of one chunk of a table.
+- **Positions are values**: a position is a plain, serializable value the caller keeps (Postgres LSN, MySQL binlog
+  file and offset or GTID set, Spanner partition tokens and watermarks). The reader never persists one.
+- **No source acknowledgement beyond what the caller passed**: a Postgres slot is confirmed only up to a position
+  the caller says it has stored, never up to what was merely read.
+- **Minimal source impact**: the source serves production traffic; cdcx's effect on it stays as close to zero as
+  possible. No lock beyond the share lock any plain read takes, and that only for a short statement or transaction:
+  no long-running transaction, no held snapshot, nothing that holds back vacuum or makes DDL wait. Each query is
+  bounded (one index range, one page range) and runs on one backend, never a full scan where a range does, never
+  parallel query workers, never an unbounded loop of queries. The CPU and I/O of reading the data is unavoidable;
+  anything beyond it is a defect.
+- **Default source configuration only**: the source database is not ours to configure. Assume each engine's
+  defaults (Cloud SQL defaults included): MySQL `binlog_row_metadata=MINIMAL`, Postgres `REPLICA IDENTITY DEFAULT`.
+  Never require a server setting beyond what CDC itself needs (logical replication, binlog in ROW format).
+- **Stand on giants**: depend on well-maintained, widely used crates. Port code (with attribution) only when the
+  upstream is unmaintained or barely used. Never write a wire protocol or parser that a sound crate provides.
+- **Explicit, no fallbacks**: no "try A, else B", no auto-discovery, no defaults that change behaviour.
+- **Fail loudly**: an unknown type, an unparseable DDL statement or a gap in the stream is an error naming what and
+  where, never a silent skip or a guessed value. The exception is a source whose types can be added at runtime,
+  such as Postgres through its extensions: it reads an unmapped type as its text output tagged `arrow.opaque`.
+- **Deterministic**: the same stream between the same positions yields the same batches.
+- **Generic**: never name an adopting organisation, its repos or its code anywhere in the project.
+
+## Coding Standards & Patterns
+- **TDD**: write the failing test first, then the code.
+- **Typing**: no `unwrap`/`expect` outside tests; errors are typed (`thiserror`) and carry context.
+- **Naming**: functions are verb + object (`decode_row`, `read_changes`).
+- **Messages are sentence-case**: start with a capital letter, no trailing period.
+- **Comments**: lowercase, explain *why* only. No changelog comments, no block-separator comments.
+- **No test-only code in `src/`**.
+- **DRY**: what every source shares lives in `cdcx-core` (change envelope, `ColumnType` to Arrow, batching,
+  `BatchStream`, `RelationMap`, the snapshot planner); one crate per engine implements its traits. Add to the core
+  when a second engine needs the same behaviour.
+- **Arguments are named at the call site**: a Python function with two or more parameters takes keyword-only
+  parameters (`*` first); one with a single parameter stays positional. Rust has no keyword arguments: a public
+  function that needs more than a connection takes an options struct with named fields (`ReadOptions`,
+  `SnapshotOptions`), never two loose parameters of the same type.
+- **Python is typed**: the native module ships a `.pyi` stub that matches the Rust signatures, and `ty check`
+  passes on the package and the tests. Tests are typed (`-> None`, typed fixtures) and start with a module
+  docstring stating what they test. Every Python module uses `from __future__ import annotations`, except stubs.
+
+## Decisions
+- A design decision is written as an ADR in `docs/adr/NNNN-<the-decision-as-a-sentence>.md` when it is implemented,
+  never ahead for the whole plan. Structure: title, context in prose, `## Considered Options`, `## Decision`,
+  `## Consequences`. Until the first release, an ADR is rewritten to the decision in force, with no superseded
+  notes, and its number can be reused; after it, a superseded ADR gets a note at its top.
+- **No ADR references outside `docs/adr/`**: never cite an ADR by number or filename in code, comments, messages or
+  docs. State the constraint inline.
+
+## Boundaries & Safety
+- ✅ **Always do**: fmt, clippy and tests before finishing a task; ruff and ty when Python changed.
+- ⚠️ **Ask first**: before adding a dependency, and before any change outside this folder.
+- ⚠️ **Commits**: Conventional Commits subject only, no Co-Authored-By footer. An ADR ships in the same commit
+  as the feat or fix that implements it. Commit or push only when asked.
+- 🚫 **No unrequested infrastructure**: no CI, release or dependabot setup unless asked.

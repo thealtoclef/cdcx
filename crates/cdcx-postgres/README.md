@@ -1,0 +1,55 @@
+# cdcx-postgres
+
+The Postgres source of cdcx: bounded reads of pgoutput logical replication, and primary key range snapshots,
+as Arrow record batches. It supports Postgres 15 or later, the versions its tests run on (15 to 18); older servers are not supported.
+
+A snapshot of a partitioned table reads each leaf partition by its own name, so the user needs `SELECT` on every
+leaf, not only on the partitioned table; `ALTER DEFAULT PRIVILEGES` covers partitions created later.
+
+## Known limitations and failure cases
+
+cdcx reads Postgres changes through logical decoding (pgoutput). Some source events never reach that stream, and
+some values cannot cross to Arrow unchanged. This section lists every such case: what happens, whether cdcx can tell,
+and what the caller does. Cases cdcx detects fail the read with an error naming the table and position; they are
+listed only when data is lost even so.
+
+### Not detected: the read succeeds and the destination diverges
+
+These are limits of logical decoding itself; every tool that reads it, Debezium, supabase/etl, RisingWave and
+Materialize included, has them. Detecting them would need an event trigger or a table on the source, which cdcx
+does not install (it assumes default source configuration), or a row count on every read, which is a full scan.
+
+| Source event | What the stream shows | What the caller does |
+|---|---|---|
+| `ALTER TABLE ... ATTACH PARTITION` of a table that holds rows | Nothing: the rows join the partitioned table without a change | Take a new snapshot of the table after attaching |
+| `ALTER TABLE ... DETACH PARTITION` | Nothing: the rows leave without a delete | Take a new snapshot after detaching |
+| `TRUNCATE` of one partition, under `publish_via_partition_root = true` | Nothing: pgoutput skips a partition's truncate when it publishes through the root | Take a new snapshot after truncating a partition; truncating the root arrives as a `truncate` row |
+| A snapshot chunk loaded after changes that followed it, such as a hard delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the primary key ordered by `_cdc_position` |
+
+A test reads a partitioned table across an attach, a detach and a single-partition truncate, and checks that none
+of them yields a row.
+
+### Detected or flagged, but data is lost or altered
+
+| Case | What cdcx does | What the caller does |
+|---|---|---|
+| An update that changes the primary key and leaves a TOAST value (a large value stored out of line) unchanged, under the default `REPLICA IDENTITY DEFAULT` | Postgres sends the value nowhere; the column is NULL and listed in `_cdc_unchanged`. No stored row exists under the new key to keep it from | Re-read the row from the source by key, or set `REPLICA IDENTITY FULL` on tables whose keys change |
+| An update that moves a row's primary key from a snapshot chunk not yet read into one already read | The row arrives only as that update; a TOAST value it left unchanged is in neither the snapshot nor the change, and is listed in `_cdc_unchanged` | As above |
+| A primary key column renamed, on a table with `REPLICA IDENTITY FULL`, while changes written before the rename are not yet read | The read fails naming the column, on every retry: the stream names the key by its old name, and the current catalog by its new one, so cdcx cannot tell which column is the key | Rename the column back, read past the rename's position, then rename it again; or take a new snapshot and start reading after the rename |
+| A partition detached, or attached again under another bound, after a snapshot of its table was planned | Its chunks fail, naming the partition and both bounds, so no chunk reads rows the plan did not cover | Take a new snapshot of the table |
+| A table dropped and created again under its name while a snapshot chunk is read | The chunk's next batch fails, so no row of the new table is read as the old one's; the batches already returned hold the old table's rows | Take a new snapshot of the table |
+| `DROP TABLE` of a requested table | The next read fails, since no table has the name. Changes written before the drop and not yet read cannot be read | Remove the table from the requested tables |
+| A requested table dropped and created again under the same name | The read fails naming both tables, since their changes cannot be told apart by name | Take a new snapshot of the new table and read it from then on |
+| A table removed from the publication during a read | Its later changes stop arriving; the next read fails, since the table is not published | Add the table back and take a new snapshot |
+| A date or timestamp `infinity` or `-infinity` | Becomes `9999-12-31 23:59:59.999999` or `0001-01-01 00:00:00`, since Arrow has no infinity; a stored `9999-12-31 23:59:59.999999` cannot be told apart from `infinity` | Treat the bounds as infinity if the source uses it |
+| An interval `infinity` or `-infinity` (Postgres 17 and later) | Becomes every field of the interval at its largest or its smallest, as Postgres stores it; no finite interval has those fields | Treat that value as infinity |
+| A time `24:00:00` | Becomes `23:59:59.999999`, since Arrow's time stops before midnight | None, or keep the column as text at the source |
+| A change replayed after its type was dropped, as when an enum is replaced by a new one | Read as text tagged with the type's name, where the same change read before the drop had the type's own Arrow type | Accept both types for the column when merging |
+| A `numeric` `NaN`, or `Infinity` in an unconstrained `numeric` | Kept as text in an `arrow.opaque` column tagged `numeric(p,s)` or `numeric`; the read never fails on it. A consumer that converts to a decimal must decide what `NaN` becomes | dlt fails naming the column; hint the column as text to keep the value |
+| A row that changed between two pages of one snapshot chunk | Each page is its own short transaction, so a chunk is not one consistent snapshot; the change arrives in the change read | Merge on the primary key, as for any change during a snapshot |
+
+### Not replicated at all
+
+Logical decoding does not carry, and cdcx does not read: sequences, DDL (cdcx sees a schema change only through
+the next row's columns), large objects (`pg_largeobject`), unlogged and temporary tables, and, before Postgres 18,
+stored generated columns. Snapshots leave out generated columns too, so snapshot and change batches still match.

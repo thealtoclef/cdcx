@@ -1,0 +1,343 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::builder::{StringBuilder, UInt64Builder};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::Schema;
+use postgres_replication::protocol::{RelationBody, TupleData};
+
+use super::Lsn;
+use super::copy::split_copy_row;
+use super::types::{PgScalar, PgType, TypeCatalog};
+use cdcx_core::{ChangeBatch, ChangeColumnsBuilder, Operation, TableRef};
+
+use crate::{Error, Result};
+use cdcx_core::Error as CoreError;
+
+/// A table's columns as the last pgoutput Relation message described them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Relation {
+    pub(crate) table: TableRef,
+    columns: Vec<RelationColumn>,
+    /// positions of the primary key's columns when the table logs full old rows, whose updates carry no old key
+    key: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelationColumn {
+    name: String,
+    column_type: PgType,
+}
+
+impl Relation {
+    pub(crate) fn table_of(body: &RelationBody) -> Result<TableRef> {
+        let protocol = |message: String| Error::MalformedRelation { message };
+        let schema = body
+            .namespace()
+            .map_err(|e| protocol(format!("invalid relation namespace: {e}")))?;
+        let name = body
+            .name()
+            .map_err(|e| protocol(format!("invalid relation name: {e}")))?;
+        Ok(TableRef::new(schema, name))
+    }
+
+    /// A table's columns as a Relation message announces them. A type the catalog does not hold but `dropped`
+    /// names, from pgoutput's Type message, was dropped after the change was written: its values are read as text
+    /// tagged with that name.
+    pub(crate) fn from_body(
+        table: TableRef,
+        body: &RelationBody,
+        catalog: &TypeCatalog,
+        dropped: &HashMap<u32, Arc<str>>,
+    ) -> Result<Self> {
+        let columns = body
+            .columns()
+            .iter()
+            .map(|column| {
+                let name = column
+                    .name()
+                    .map_err(|e| Error::MalformedRelation {
+                        message: format!("invalid column name in table {table}: {e}"),
+                    })?
+                    .to_owned();
+                // pgoutput sends the OID as a signed integer
+                let oid = column.type_id() as u32;
+                let column_type = match resolve_column(catalog, &table, &name, oid, column.type_modifier()) {
+                    Err(Error::UnknownType { .. }) if dropped.contains_key(&oid) => {
+                        PgType::Scalar(PgScalar::Opaque(Arc::clone(&dropped[&oid])))
+                    }
+                    resolved => resolved?,
+                };
+                Ok(RelationColumn { name, column_type })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            table,
+            columns,
+            key: Vec::new(),
+        })
+    }
+
+    /// A table's columns as a snapshot reads them, with each column's type OID and type modifier.
+    pub(crate) fn from_columns(
+        table: TableRef,
+        columns: impl IntoIterator<Item = (String, u32, i32)>,
+        catalog: &TypeCatalog,
+    ) -> Result<Self> {
+        let columns = columns
+            .into_iter()
+            .map(|(name, oid, modifier)| {
+                let column_type = resolve_column(catalog, &table, &name, oid, modifier)?;
+                Ok(RelationColumn { name, column_type })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            table,
+            columns,
+            key: Vec::new(),
+        })
+    }
+
+    /// Sets the primary key: it tells whether an update of a table logging full old rows changed the key, and
+    /// where a snapshot page ends. `missing` is the error for a key column the relation does not have.
+    pub(crate) fn with_key(mut self, key: &[String], missing: impl Fn(&TableRef, &str) -> Error) -> Result<Self> {
+        self.key = key
+            .iter()
+            .map(|name| {
+                self.columns
+                    .iter()
+                    .position(|column| column.name == *name)
+                    .ok_or_else(|| missing(&self.table, name))
+            })
+            .collect::<Result<_>>()?;
+        Ok(self)
+    }
+
+    /// Whether an update moved the row to another primary key; an unchanged TOAST value is not a change.
+    pub(crate) fn changes_key(&self, old: &[TupleData], new: &[TupleData]) -> bool {
+        self.key.iter().any(|&index| match (old.get(index), new.get(index)) {
+            (_, Some(TupleData::UnchangedToast)) => false,
+            (Some(TupleData::Null), Some(TupleData::Null)) => false,
+            (Some(TupleData::Text(old)), Some(TupleData::Text(new))) => old != new,
+            _ => true,
+        })
+    }
+
+    pub(crate) fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+}
+
+fn resolve_column(catalog: &TypeCatalog, table: &TableRef, column: &str, oid: u32, modifier: i32) -> Result<PgType> {
+    catalog.resolve(oid, modifier).map_err(|type_oid| Error::UnknownType {
+        table: table.to_string(),
+        column: column.to_owned(),
+        type_oid,
+    })
+}
+
+/// Rows of one table, kept as pgoutput text until the batch is finished.
+pub(crate) struct TableBuffer {
+    relation: Arc<Relation>,
+    values: Vec<StringBuilder>,
+    changes: ChangeColumnsBuilder,
+    positions: UInt64Builder,
+    bytes: usize,
+}
+
+/// A row change as it arrives in the stream.
+pub(crate) struct RowChange<'a> {
+    pub(crate) operation: Operation,
+    pub(crate) tuple: &'a [TupleData],
+    /// the old row, when the table logs full rows, to fill unchanged TOAST values from
+    pub(crate) old_tuple: Option<&'a [TupleData]>,
+    pub(crate) commit_timestamp_nanos: i64,
+    pub(crate) lsn: u64,
+}
+
+impl TableBuffer {
+    pub(crate) fn new(relation: Arc<Relation>) -> Self {
+        let values = relation.columns.iter().map(|_| StringBuilder::new()).collect();
+        Self {
+            relation,
+            values,
+            changes: ChangeColumnsBuilder::new(),
+            positions: UInt64Builder::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn relation(&self) -> &Arc<Relation> {
+        &self.relation
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    /// Bytes of value text buffered.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn append(&mut self, change: RowChange<'_>) -> Result<()> {
+        let columns = &self.relation.columns;
+        let protocol = |message: String| Error::Protocol {
+            lsn: Lsn::from(change.lsn).to_string(),
+            message,
+        };
+        if change.tuple.len() != columns.len() {
+            return Err(protocol(format!(
+                "row of table {} has {} values for {} columns",
+                self.relation.table,
+                change.tuple.len(),
+                columns.len()
+            )));
+        }
+        for (index, (column, value)) in columns.iter().zip(change.tuple).enumerate() {
+            let value = match value {
+                TupleData::UnchangedToast => match change.old_tuple.and_then(|old| old.get(index)) {
+                    Some(old @ TupleData::Text(_)) => old,
+                    _ => {
+                        self.changes.mark_unchanged(&column.name);
+                        &TupleData::Null
+                    }
+                },
+                value => value,
+            };
+            let builder = &mut self.values[index];
+            match value {
+                TupleData::Null | TupleData::UnchangedToast => builder.append_null(),
+                TupleData::Text(bytes) => {
+                    let text = std::str::from_utf8(bytes).map_err(|e| {
+                        protocol(format!(
+                            "value of column {} of table {} is not UTF-8: {e}",
+                            column.name, self.relation.table
+                        ))
+                    })?;
+                    builder.append_value(text);
+                    self.bytes += text.len();
+                }
+                TupleData::Binary(_) => {
+                    return Err(protocol(format!(
+                        "column {} of table {} arrived in binary format, which cdcx does not request",
+                        column.name, self.relation.table
+                    )));
+                }
+            }
+        }
+        self.changes.append(change.operation, change.commit_timestamp_nanos);
+        self.positions.append_value(change.lsn);
+        Ok(())
+    }
+
+    /// Appends a row of `COPY ... TO STDOUT` text, which has no unchanged TOAST values.
+    /// Appends one COPY row and sets `key` to its primary key values, in key order.
+    pub(crate) fn append_copy_row(
+        &mut self,
+        operation: Operation,
+        commit_timestamp_nanos: i64,
+        lsn: u64,
+        row: &[u8],
+        buffer: &mut String,
+        key: &mut Vec<Option<String>>,
+    ) -> Result<()> {
+        let mut index = 0;
+        let values = &mut self.values;
+        let key_columns = &self.relation.key;
+        key.resize(key_columns.len(), None);
+        let mut bytes = 0;
+        split_copy_row(row, values.len(), buffer, |value| {
+            if let Some(builder) = values.get_mut(index) {
+                bytes += value.map_or(0, str::len);
+                builder.append_option(value);
+            }
+            if let Some(slot) = key_columns.iter().position(|&column| column == index) {
+                key[slot] = value.map(str::to_owned);
+            }
+            index += 1;
+        })
+        .map_err(|message| Error::MalformedSnapshotRow {
+            table: self.relation.table.to_string(),
+            message,
+        })?;
+        self.bytes += bytes;
+        self.changes.append(operation, commit_timestamp_nanos);
+        self.positions.append_value(lsn);
+        Ok(())
+    }
+
+    pub(crate) fn finish<P>(mut self, position: P) -> Result<ChangeBatch<P>> {
+        let table = self.relation.table.clone();
+        let mut fields = Vec::with_capacity(self.values.len());
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.values.len());
+        for (column, builder) in self.relation.columns.iter().zip(&mut self.values) {
+            let array = column.column_type.convert_text(&builder.finish()).map_err(|source| {
+                Error::Core(CoreError::Convert {
+                    table: table.to_string(),
+                    column: column.name.clone(),
+                    source,
+                })
+            })?;
+            // every column is nullable: a delete carries only the key
+            let field = column.column_type.column_type().field(&column.name).map_err(|source| {
+                Error::Core(CoreError::Arrow {
+                    context: format!("typing column {} of table {table}", column.name),
+                    source,
+                })
+            })?;
+            fields.push(field);
+            arrays.push(array);
+        }
+        let data = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|source| {
+            Error::Core(CoreError::Arrow {
+                context: format!("building the rows of table {table}"),
+                source,
+            })
+        })?;
+        let changes = self.changes.finish(Arc::new(self.positions.finish()))?;
+        Ok(ChangeBatch::try_new(table, data, changes, position)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+
+    fn text(value: &str) -> TupleData {
+        TupleData::Text(Bytes::copy_from_slice(value.as_bytes()))
+    }
+
+    #[test]
+    fn sees_a_key_change_only_in_the_primary_key_columns() {
+        let catalog = TypeCatalog::new([], [], []);
+        let columns = [("label".to_owned(), 25, -1), ("id".to_owned(), 23, -1)];
+        let relation = Relation::from_columns(TableRef::new("public", "t"), columns, &catalog)
+            .unwrap()
+            .with_key(&["id".to_owned()], |_, column| panic!("{column}"))
+            .unwrap();
+
+        assert!(!relation.changes_key(&[text("a"), text("1")], &[text("b"), text("1")]));
+        assert!(relation.changes_key(&[text("a"), text("1")], &[text("a"), text("2")]));
+        assert!(!relation.changes_key(&[text("a"), text("1")], &[text("a"), TupleData::UnchangedToast]));
+    }
+
+    #[test]
+    fn fails_on_a_primary_key_column_missing_from_the_relation() {
+        let catalog = TypeCatalog::new([], [], []);
+        let relation =
+            Relation::from_columns(TableRef::new("public", "t"), [("id".to_owned(), 23, -1)], &catalog).unwrap();
+
+        let err = relation
+            .with_key(&["gone".to_owned()], |table, column| Error::SnapshotKeyColumn {
+                table: table.to_string(),
+                column: column.to_owned(),
+            })
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("gone") && err.contains("public.t"), "{err}");
+    }
+}

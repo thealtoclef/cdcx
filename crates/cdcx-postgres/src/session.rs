@@ -1,0 +1,399 @@
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+use tokio_postgres::{Client, Config, SimpleQueryMessage};
+
+use super::Lsn;
+use super::tls::make_tls;
+use super::types::TypeCatalog;
+use cdcx_core::TableRef;
+
+use crate::{Error, Result};
+use cdcx_core::Error as CoreError;
+
+/// Session settings that make text values and quoted literals independent of the server's, role's and caller's settings, and keep
+/// each query on one backend: no parallel query workers on the source.
+const SESSION_OPTIONS: &str = "-c DateStyle=ISO -c TimeZone=UTC -c IntervalStyle=iso_8601 -c bytea_output=hex \
+     -c extra_float_digits=3 -c lc_monetary=C -c standard_conforming_strings=on \
+     -c max_parallel_workers_per_gather=0";
+/// Names and kinds of the types that are not true arrays, for enums and opaque types, composites included.
+const TYPE_QUERY: &str = "SELECT t.oid::text, t.typname, t.typtype::text FROM pg_type t \
+     WHERE NOT EXISTS (SELECT 1 FROM pg_type e WHERE e.oid = t.typelem AND e.typarray = t.oid)";
+/// Domains, with their base type and the modifier it was declared with.
+const DOMAIN_QUERY: &str = "SELECT oid::text, typbasetype::text, typtypmod::text FROM pg_type WHERE typtype = 'd'";
+/// True array types, with the element's delimiter: an array type is the one its element type names as its array.
+const ARRAY_QUERY: &str = "SELECT t.oid::text, e.oid::text, ascii(e.typdelim)::text FROM pg_type t \
+     JOIN pg_type e ON e.oid = t.typelem AND e.typarray = t.oid";
+pub(crate) fn parse_config(connection: &str) -> Result<Config> {
+    let mut config: Config = connection.parse().map_err(|source| Error::PostgresConfig { source })?;
+    let options = match config.get_options() {
+        // later settings win, so ours follow the caller's
+        Some(existing) => format!("{existing} {SESSION_OPTIONS}"),
+        None => SESSION_OPTIONS.to_owned(),
+    };
+    config.options(options);
+    Ok(config)
+}
+
+pub(crate) async fn connect(config: &Config) -> Result<(Client, JoinHandle<()>)> {
+    let (client, connection) = config
+        .connect(make_tls(config)?)
+        .await
+        .map_err(|source| Error::Postgres {
+            context: "connecting".to_owned(),
+            source,
+        })?;
+    // the connection ends with the client; its error surfaces through the client's next call
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok((client, task))
+}
+
+/// How long a closing connection gets to end its session before its task is stopped.
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Closes a connection: dropping the client sends Terminate, so the server ends the session at once instead of
+/// on a broken socket; a connection that does not end in `CLOSE_TIMEOUT` is stopped.
+pub(crate) async fn disconnect(client: Client, mut task: JoinHandle<()>) {
+    drop(client);
+    if tokio::time::timeout(CLOSE_TIMEOUT, &mut task).await.is_err() {
+        task.abort();
+    }
+}
+
+pub(crate) async fn simple_query(client: &Client, query: &str) -> Result<Vec<Vec<Option<String>>>> {
+    let messages = client.simple_query(query).await.map_err(|source| Error::Postgres {
+        context: format!("running `{query}`"),
+        source,
+    })?;
+    Ok(messages
+        .into_iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => {
+                Some((0..row.len()).map(|index| row.get(index).map(str::to_owned)).collect())
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+/// The single value of a query that returns one row with one column.
+pub(crate) async fn query_value(client: &Client, query: &str) -> Result<String> {
+    let rows = simple_query(client, query).await?;
+    rows.into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next())
+        .flatten()
+        .ok_or_else(|| {
+            Error::Core(CoreError::UnexpectedResult {
+                query: query.to_owned(),
+                message: "no value".to_owned(),
+            })
+        })
+}
+
+pub(crate) async fn query_lsn(client: &Client, query: &str) -> Result<Lsn> {
+    query_value(client, query).await?.parse()
+}
+
+pub(crate) async fn read_type_catalog(client: &Client) -> Result<TypeCatalog> {
+    let types = read_rows(client, TYPE_QUERY, |row| match row {
+        [Some(oid), Some(name), Some(kind)] => Some((oid.parse().ok()?, name.clone(), kind.chars().next()?)),
+        _ => None,
+    })
+    .await?;
+    let domains = read_rows(client, DOMAIN_QUERY, |row| match row {
+        [Some(oid), Some(base), Some(modifier)] => {
+            Some((oid.parse().ok()?, base.parse().ok()?, modifier.parse().ok()?))
+        }
+        _ => None,
+    })
+    .await?;
+    let arrays = read_rows(client, ARRAY_QUERY, |row| match row {
+        [Some(oid), Some(element), Some(delimiter)] => {
+            Some((oid.parse().ok()?, element.parse().ok()?, delimiter.parse().ok()?))
+        }
+        _ => None,
+    })
+    .await?;
+    Ok(TypeCatalog::new(types, domains, arrays))
+}
+
+/// Runs a query and parses every row; a row that does not parse is an error.
+pub(crate) async fn read_rows<T>(
+    client: &Client,
+    query: &str,
+    parse: impl Fn(&[Option<String>]) -> Option<T>,
+) -> Result<Vec<T>> {
+    parse_rows(query, &simple_query(client, query).await?, parse)
+}
+
+fn parse_rows<T>(
+    query: &str,
+    rows: &[Vec<Option<String>>],
+    parse: impl Fn(&[Option<String>]) -> Option<T>,
+) -> Result<Vec<T>> {
+    rows.iter()
+        .map(|row| parse(row))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            Error::Core(CoreError::UnexpectedResult {
+                query: query.to_owned(),
+                message: "malformed row".to_owned(),
+            })
+        })
+}
+
+pub(crate) fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+pub(crate) fn quote_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+pub(crate) async fn check_publication(client: &Client, publication: &str, tables: &[TableRef]) -> Result<()> {
+    let query = format!(
+        "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {}",
+        quote_literal(publication)
+    );
+    let published = read_rows(client, &query, |row| match row {
+        [Some(schema), Some(name)] => Some(TableRef::new(schema.as_str(), name.as_str())),
+        _ => None,
+    })
+    .await?
+    .into_iter()
+    .collect::<HashSet<TableRef>>();
+    if let Some(table) = tables.iter().find(|table| !published.contains(*table)) {
+        return Err(Error::TableNotPublished {
+            table: table.to_string(),
+            publication: publication.to_owned(),
+        });
+    }
+    check_operations(client, publication).await?;
+    check_filters(client, publication, tables).await?;
+    check_generated_columns(client, publication).await?;
+    for table in tables {
+        // changes are merged on the primary key, whatever the replica identity logs
+        if read_primary_key(client, &Relation::Named(table)).await?.is_empty() {
+            return Err(Error::Core(CoreError::NoPrimaryKey {
+                table: table.to_string(),
+            }));
+        }
+        check_replica_identity(client, table, &Relation::Named(table)).await?;
+    }
+    Ok(())
+}
+
+/// A publication that skips an operation drops changes a snapshot still holds.
+async fn check_operations(client: &Client, publication: &str) -> Result<()> {
+    let query = format!(
+        "SELECT pubinsert::text, pubupdate::text, pubdelete::text, pubtruncate::text FROM pg_publication \
+         WHERE pubname = {}",
+        quote_literal(publication)
+    );
+    let flags = read_rows(client, &query, |row| {
+        row.iter()
+            .map(|flag| flag.as_deref().map(|flag| flag == "true"))
+            .collect::<Option<Vec<_>>>()
+    })
+    .await?;
+    let skipped: Vec<&str> = ["insert", "update", "delete", "truncate"]
+        .into_iter()
+        .zip(flags.first().into_iter().flatten())
+        .filter_map(|(operation, published)| (!published).then_some(operation))
+        .collect();
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    Err(Error::PublicationOperations {
+        publication: publication.to_owned(),
+        operations: skipped.join(", "),
+    })
+}
+
+/// Column lists and row filters publish part of a table; snapshots read all of it, so a change batch and a snapshot
+/// batch of such a table would differ.
+async fn check_filters(client: &Client, publication: &str, tables: &[TableRef]) -> Result<()> {
+    let query = format!(
+        "SELECT n.nspname, c.relname, (r.prattrs IS NOT NULL)::text, (r.prqual IS NOT NULL)::text \
+         FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid \
+         JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE p.pubname = {}",
+        quote_literal(publication)
+    );
+    let filtered = read_rows(client, &query, |row| match row {
+        [Some(schema), Some(name), Some(columns), Some(rows)] => Some((
+            TableRef::new(schema.as_str(), name.as_str()),
+            columns == "true",
+            rows == "true",
+        )),
+        _ => None,
+    })
+    .await?;
+    for (table, columns, rows) in filtered.into_iter().filter(|(table, ..)| tables.contains(table)) {
+        let (table, publication) = (table.to_string(), publication.to_owned());
+        if columns {
+            return Err(Error::PublicationColumnList { table, publication });
+        }
+        if rows {
+            return Err(Error::PublicationRowFilter { table, publication });
+        }
+    }
+    Ok(())
+}
+
+/// Postgres 18 can publish stored generated columns, which a snapshot does not read; read as JSON, the setting is
+/// absent before 18, where nothing publishes them.
+async fn check_generated_columns(client: &Client, publication: &str) -> Result<()> {
+    let query = format!(
+        "SELECT to_jsonb(p) ->> 'pubgencols' FROM pg_publication p WHERE pubname = {}",
+        quote_literal(publication)
+    );
+    let published = read_rows(client, &query, |row| match row {
+        [kind] => Some(kind.as_deref().is_some_and(|kind| kind != "n")),
+        _ => None,
+    })
+    .await?;
+    if published.contains(&true) {
+        return Err(Error::PublicationGeneratedColumns {
+            publication: publication.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// An update or a delete carries the old row's replica identity; a caller merges on the primary key, so an identity
+/// index must be the primary key's. A default or full identity carries it.
+pub(crate) async fn check_replica_identity(client: &Client, table: &TableRef, relation: &Relation<'_>) -> Result<()> {
+    let query = format!(
+        "SELECT x.relname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid \
+         WHERE i.indrelid = {} AND i.indisreplident AND NOT i.indisprimary",
+        relation.to_sql()
+    );
+    let indexes = read_rows(client, &query, |row| match row {
+        [Some(index)] => Some(index.clone()),
+        _ => None,
+    })
+    .await?;
+    match indexes.into_iter().next() {
+        Some(index) => Err(Error::ReplicaIdentityIndex {
+            table: table.to_string(),
+            index,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// A table in a catalog query: by its current name, or by its OID, which a rename does not change.
+pub(crate) enum Relation<'a> {
+    Named(&'a TableRef),
+    Oid(u32),
+}
+
+impl Relation<'_> {
+    fn to_sql(&self) -> String {
+        match self {
+            Self::Named(table) => format!("{}::regclass", quote_literal(&quote_table_name(table))),
+            Self::Oid(oid) => format!("{oid}::oid"),
+        }
+    }
+}
+
+/// The OID of every requested table, which a read matches the stream's tables by; a table that does not exist
+/// under its requested name, because it was renamed or dropped, is an error.
+pub(crate) async fn read_table_oids(client: &Client, tables: &[TableRef]) -> Result<HashMap<u64, TableRef>> {
+    let mut oids = HashMap::with_capacity(tables.len());
+    for table in tables {
+        let query = format!(
+            "SELECT to_regclass({})::oid::text",
+            quote_literal(&quote_table_name(table))
+        );
+        let oid = simple_query(client, &query)
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next().flatten())
+            .ok_or_else(|| Error::TableNotFound {
+                table: table.to_string(),
+            })?;
+        let oid: u64 = oid.parse().map_err(|e| {
+            Error::Core(CoreError::UnexpectedResult {
+                query: query.clone(),
+                message: format!("{oid}: {e}"),
+            })
+        })?;
+        oids.insert(oid, table.clone());
+    }
+    Ok(oids)
+}
+
+/// A table's primary key columns, in key order, with each column's SQL type.
+pub(crate) async fn read_primary_key(client: &Client, relation: &Relation<'_>) -> Result<Vec<(String, String)>> {
+    let query = format!(
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_index i \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) \
+         WHERE i.indrelid = {} AND i.indisprimary \
+         ORDER BY array_position(i.indkey::int2[], a.attnum)",
+        relation.to_sql()
+    );
+    read_rows(client, &query, |row| match row {
+        [Some(name), Some(sql_type)] => Some((name.clone(), sql_type.clone())),
+        _ => None,
+    })
+    .await
+}
+
+pub(crate) fn quote_table_name(table: &TableRef) -> String {
+    format!("{}.{}", quote_identifier(&table.schema), quote_identifier(&table.name))
+}
+
+/// A read streams from a logical slot of the pgoutput plugin; `plugin` is `None` for a physical slot.
+pub(crate) fn check_slot_plugin(slot: &str, plugin: Option<&str>) -> Result<()> {
+    match plugin {
+        Some("pgoutput") => Ok(()),
+        Some(other) => Err(Error::SlotPlugin {
+            slot: slot.to_owned(),
+            found: format!("a logical slot of plugin {other}"),
+        }),
+        None => Err(Error::SlotPlugin {
+            slot: slot.to_owned(),
+            found: "a physical slot".to_owned(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_id(row: &[Option<String>]) -> Option<u32> {
+        match row {
+            [Some(id)] => id.parse().ok(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parses_rows_and_fails_on_a_malformed_one() {
+        let rows = vec![vec![Some("1".to_owned())], vec![Some("2".to_owned())]];
+        assert_eq!(parse_rows("q", &rows, parse_id).unwrap(), [1, 2]);
+
+        let rows = vec![vec![Some("1".to_owned())], vec![None]];
+        let err = parse_rows("SELECT oid FROM pg_type", &rows, parse_id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("SELECT oid FROM pg_type") && err.contains("malformed row"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn quotes_identifiers_and_literals() {
+        assert_eq!(quote_identifier("We\"ird.Name"), "\"We\"\"ird.Name\"");
+        assert_eq!(quote_literal("it's \\"), "'it''s \\'");
+    }
+}

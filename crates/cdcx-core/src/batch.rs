@@ -1,0 +1,111 @@
+use std::future::Future;
+
+use crate::{ChangeBatch, Error, Result};
+
+/// The most value bytes a batch buffers. Arrow's `Utf8`, `Binary` and `List` columns address their values with
+/// 32-bit offsets, so a column holds less than 2 GiB; a batch flushed once it reaches 1 GiB stays below that limit
+/// as long as one value stays below 1 GiB, which holds for Postgres (1 GB) and MySQL (`max_allowed_packet`).
+pub const MAX_BATCH_BYTES: usize = 1 << 30;
+
+/// The limits a read flushes a batch at, named so a call cannot swap them.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchSize {
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+impl BatchSize {
+    /// A batch holds at least one row, and between one byte and `MAX_BATCH_BYTES` of values.
+    pub fn check(&self) -> Result<()> {
+        if self.rows == 0 {
+            return Err(Error::InvalidBatchRows { batch_rows: self.rows });
+        }
+        if self.bytes == 0 || self.bytes > MAX_BATCH_BYTES {
+            return Err(Error::InvalidBatchBytes {
+                batch_bytes: self.bytes,
+                max: MAX_BATCH_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A bounded read that yields Arrow batches until it ends: a change read up to its stop position, or a snapshot
+/// chunk. After an error it stays failed: a later batch would follow rows the failure lost.
+pub trait BatchStream {
+    /// the position each batch ends at; `()` for a snapshot, whose rows precede every change
+    type Position;
+    type Error;
+
+    /// The next batch, or `None` once the read reached its end.
+    fn next_batch(
+        &mut self,
+    ) -> impl Future<Output = std::result::Result<Option<ChangeBatch<Self::Position>>, Self::Error>> + Send;
+}
+
+/// Keeps a read failed once one of its steps failed, so it cannot go on past what the failure lost.
+#[derive(Debug, Default)]
+pub struct Failure {
+    failed: bool,
+}
+
+impl Failure {
+    /// Fails with `failed` if an earlier step failed.
+    pub fn check<E>(&self, failed: impl FnOnce() -> E) -> std::result::Result<(), E> {
+        match self.failed {
+            true => Err(failed()),
+            false => Ok(()),
+        }
+    }
+
+    /// Records the outcome of a step; true if it failed, so the caller releases what the read held.
+    pub fn record<T, E>(&mut self, outcome: &std::result::Result<T, E>) -> bool {
+        self.failed |= outcome.is_err();
+        outcome.is_err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_batch_sizes() {
+        assert!(BatchSize { rows: 1, bytes: 1 }.check().is_ok());
+        assert!(
+            BatchSize {
+                rows: 1,
+                bytes: MAX_BATCH_BYTES
+            }
+            .check()
+            .is_ok()
+        );
+        assert!(matches!(
+            BatchSize { rows: 0, bytes: 1 }.check(),
+            Err(Error::InvalidBatchRows { .. })
+        ));
+        assert!(matches!(
+            BatchSize { rows: 1, bytes: 0 }.check(),
+            Err(Error::InvalidBatchBytes { .. })
+        ));
+        assert!(matches!(
+            BatchSize {
+                rows: 1,
+                bytes: MAX_BATCH_BYTES + 1
+            }
+            .check(),
+            Err(Error::InvalidBatchBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn stays_failed_after_a_failed_step() {
+        let mut failure = Failure::default();
+
+        assert!(!failure.record(&Ok::<(), ()>(())));
+        assert!(failure.check(|| "failed").is_ok());
+        assert!(failure.record(&Err::<(), ()>(())));
+        assert!(!failure.record(&Ok::<(), ()>(())));
+        assert_eq!(failure.check(|| "failed"), Err("failed"));
+    }
+}

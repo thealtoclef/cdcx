@@ -1,0 +1,33 @@
+[package]
+name = "cdcx-postgres"
+description = "cdcx source for Postgres: pgoutput logical replication and primary key range snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-cast.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
+cdcx-core.workspace = true
+futures-util.workspace = true
+pg_interval.workspace = true
+postgres-replication.workspace = true
+rustls.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres = { workspace = true, features = ["runtime"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+testcontainers.workspace = true
+testcontainers-modules.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+//! Postgres logical replication through the pgoutput plugin, and table snapshots with the same types.
+
+mod array;
+mod copy;
+mod datetime;
+mod error;
+mod lsn;
+mod reader;
+mod session;
+mod snapshot;
+mod source;
+mod table;
+mod tls;
+mod types;
+
+pub use error::{Error, Result};
+pub use lsn::Lsn;
+pub use reader::{PostgresReader, ReadOptions, current_position};
+pub use snapshot::{PostgresSnapshot, SnapshotOptions, plan_snapshot};
+pub use source::{DropSlotOptions, PrepareOptions, drop_slot, prepare};

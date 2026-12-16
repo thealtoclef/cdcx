@@ -1,0 +1,20 @@
+[package]
+name = "cdcx-core"
+description = "What every cdcx source shares: the change envelope, the Arrow type mapping, snapshot planning and batching"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-cast.workspace = true
+arrow-schema.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

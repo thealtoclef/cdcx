@@ -1,0 +1,32 @@
+//! What every cdcx source shares, so a source implements only what is particular to its engine.
+//!
+//! - [`change`]: the change envelope, the metadata columns every batch carries and [`ChangeBatch`].
+//! - [`Position`]: the plain value a caller stores to resume a read.
+//! - [`types`]: the Arrow type of every column, with Arrow's canonical extension types, and the decoding of the
+//!   text forms engines share.
+//! - [`batch`]: batch size limits, [`BatchStream`], which every read and snapshot implements, and [`Failure`],
+//!   which keeps a failed read failed.
+//! - [`relations`]: the tables a change stream announced, matched to the requested ones by the engine's table id.
+//! - [`snapshot`]: primary key range snapshots; a source answers two queries and the planning is shared.
+
+pub mod batch;
+pub mod change;
+mod error;
+mod position;
+pub mod relations;
+pub mod snapshot;
+pub mod types;
+
+pub use batch::{BatchSize, BatchStream, Failure, MAX_BATCH_BYTES};
+pub use change::{
+    COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumns, ChangeColumnsBuilder, OPERATION_COLUMN, Operation,
+    POSITION_COLUMN, RESERVED_COLUMN_PREFIX, TableRef, UNCHANGED_COLUMN,
+};
+pub use error::{Error, Result};
+pub use position::Position;
+pub use relations::RelationMap;
+pub use snapshot::{
+    KeyColumn, Page, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, check_chunk_key,
+    check_chunk_partition, plan_snapshot, size_next_page,
+};
+pub use types::ColumnType;

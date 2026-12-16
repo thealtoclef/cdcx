@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "cdcx"
+description = "Bounded change data capture reader for Postgres, MySQL and Spanner, yielding Arrow record batches"
+requires-python = ">=3.11"
+dependencies = ["pyarrow>=14"]
+dynamic = ["version"]
+
+[dependency-groups]
+test = ["pytest>=8", "testcontainers>=4.15"]
+lint = ["ruff>=0.17,<0.18", "ty>=1.4,<1.5"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "cdcx._cdcx"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["I", "B", "C4", "UP", "SIM"]
+
+[tool.ty.environment]
+python = "../../.venv"
+extra-paths = ["tests"]
+
+[tool.ty.src]
+include = ["python", "tests"]
