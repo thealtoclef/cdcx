@@ -19,18 +19,28 @@ use arrow_schema::{ArrowError, DataType, Field, IntervalUnit, TimeUnit};
 /// The zone of every timestamp with a time zone: the values are instants, written in UTC.
 pub const TIMESTAMP_ZONE: &str = "UTC";
 pub const UUID_BYTES: i32 = 16;
+/// The most digits Arrow's Decimal128 holds.
+pub const DECIMAL128_MAX_PRECISION: u8 = 38;
 
 /// A column's type as cdcx reads it, which decides its Arrow field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnType {
     Boolean,
+    Int8,
     Int16,
     Int32,
     Int64,
+    UInt8,
+    UInt16,
     UInt32,
     UInt64,
     Float32,
     Float64,
+    /// an exact decimal with a declared precision and scale: Decimal128 up to 38 digits, Decimal256 beyond
+    Decimal {
+        precision: u8,
+        scale: i8,
+    },
     Date,
     /// a time of day, in microseconds
     Time,
@@ -40,6 +50,8 @@ pub enum ColumnType {
     TimestampUtc,
     /// months, days and nanoseconds kept apart, as Postgres and Arrow do
     Interval,
+    /// a signed span of time, in microseconds, such as a MySQL `TIME`, which is not a time of day
+    Duration,
     Binary,
     Uuid,
     Json,
@@ -71,18 +83,26 @@ impl ColumnType {
     pub fn data_type(&self) -> Result<DataType, ArrowError> {
         Ok(match self {
             Self::Boolean => DataType::Boolean,
+            Self::Int8 => DataType::Int8,
             Self::Int16 => DataType::Int16,
             Self::Int32 => DataType::Int32,
             Self::Int64 => DataType::Int64,
+            Self::UInt8 => DataType::UInt8,
+            Self::UInt16 => DataType::UInt16,
             Self::UInt32 => DataType::UInt32,
             Self::UInt64 => DataType::UInt64,
             Self::Float32 => DataType::Float32,
             Self::Float64 => DataType::Float64,
+            Self::Decimal { precision, scale } if *precision <= DECIMAL128_MAX_PRECISION => {
+                DataType::Decimal128(*precision, *scale)
+            }
+            Self::Decimal { precision, scale } => DataType::Decimal256(*precision, *scale),
             Self::Date => DataType::Date32,
             Self::Time => DataType::Time64(TimeUnit::Microsecond),
             Self::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
             Self::TimestampUtc => DataType::Timestamp(TimeUnit::Microsecond, Some(TIMESTAMP_ZONE.into())),
             Self::Interval => DataType::Interval(IntervalUnit::MonthDayNano),
+            Self::Duration => DataType::Duration(TimeUnit::Microsecond),
             Self::Binary => DataType::Binary,
             Self::Uuid => DataType::FixedSizeBinary(UUID_BYTES),
             Self::Json | Self::Text | Self::Opaque { .. } => DataType::Utf8,
@@ -147,6 +167,29 @@ mod tests {
 
     fn extension(field: &Field) -> Option<&str> {
         field.metadata().get(EXTENSION_TYPE_NAME_KEY).map(String::as_str)
+    }
+
+    #[test]
+    fn maps_a_decimal_to_the_narrowest_arrow_decimal_that_holds_its_precision() {
+        let narrow = ColumnType::Decimal {
+            precision: 38,
+            scale: 2,
+        };
+        let wide = ColumnType::Decimal {
+            precision: 65,
+            scale: 30,
+        };
+
+        assert_eq!(narrow.data_type().unwrap(), DataType::Decimal128(38, 2));
+        assert_eq!(wide.data_type().unwrap(), DataType::Decimal256(65, 30));
+    }
+
+    #[test]
+    fn maps_a_duration_to_microseconds() {
+        assert_eq!(
+            ColumnType::Duration.data_type().unwrap(),
+            DataType::Duration(TimeUnit::Microsecond)
+        );
     }
 
     #[test]

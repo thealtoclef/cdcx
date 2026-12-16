@@ -1,0 +1,106 @@
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Core(#[from] cdcx_core::Error),
+
+    #[error("Invalid MySQL position {text}: {message}")]
+    InvalidPosition { text: String, message: String },
+
+    #[error("Invalid MySQL connection string: {message}")]
+    ConnectionString { message: String },
+
+    #[error("MySQL failed {context}: {source}")]
+    Mysql {
+        context: String,
+        #[source]
+        source: mysql_async::Error,
+    },
+
+    #[error("Server setting {setting} is `{value}`, but cdcx needs `{expected}`: {why}")]
+    ServerSetting {
+        setting: String,
+        value: String,
+        expected: String,
+        why: String,
+    },
+
+    #[error(
+        "Start position {start} and stop position {stop} are of different kinds; a read takes two file positions or two GTID sets"
+    )]
+    PositionKinds { start: String, stop: String },
+
+    #[error(
+        "Stop position {stop} is past the server's current binlog position {current}: a read ends only at a \
+         position the server has written; read the stop position from the server"
+    )]
+    StopAhead { stop: String, current: String },
+
+    #[error(
+        "Start position {start} is no longer in the binlog, which the server purged (it holds {available}): the \
+         changes after it are gone; take a new snapshot"
+    )]
+    StartPurged { start: String, available: String },
+
+    #[error("Table {table} does not exist")]
+    TableNotFound { table: String },
+
+    #[error("Column {column} of table {table} has a type cdcx does not read: {message}")]
+    UnsupportedType {
+        table: String,
+        column: String,
+        message: String,
+    },
+
+    #[error("Cannot read column {column} of table {table} at binlog position {position}: {message}")]
+    Decode {
+        table: String,
+        column: String,
+        position: String,
+        message: String,
+    },
+
+    #[error("Table {table} in the binlog does not match its definition: {message}")]
+    SchemaMismatch { table: String, message: String },
+
+    #[error(
+        "Columns of table {table} before the DDL at binlog position {position} cannot be named: {reason}; take a new \
+         snapshot of the table and read its changes from that position"
+    )]
+    ColumnsUnknown {
+        table: String,
+        reason: String,
+        position: String,
+    },
+
+    #[error("Cannot read the DDL at binlog position {position}: {message}")]
+    Ddl { position: String, message: String },
+
+    #[error(
+        "A DDL statement at binlog position {position} was written while the read loaded the catalog, so the catalog \
+         may or may not include it; read again"
+    )]
+    CatalogRaced { position: String },
+
+    #[error(
+        "Table {table} was dropped at binlog position {position}, after the read's start, so rows read before then \
+         belong to a table that no longer exists; take a new snapshot and read from the position it started at"
+    )]
+    TableDropped { table: String, position: String },
+
+    #[error(
+        "Table {table} changed in an XA transaction at binlog position {position}; cdcx does not read XA \
+         transactions, whose rows the binlog writes when they are prepared and which commit or roll back later"
+    )]
+    XaTransaction { table: String, position: String },
+
+    #[error("Snapshot bound {value} of key column {column} is not a value of the column's type")]
+    InvalidBound { column: String, value: String },
+
+    #[error("Malformed binlog at position {position}: {message}")]
+    Protocol { position: String, message: String },
+
+    #[error("Binlog stream sent nothing for {seconds} s after position {position}; the connection is gone")]
+    StreamSilent { seconds: u64, position: String },
+}

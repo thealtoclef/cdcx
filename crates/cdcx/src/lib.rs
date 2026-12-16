@@ -5,4 +5,5 @@
 //! module.
 
 pub use cdcx_core::*;
+pub use cdcx_mysql as mysql;
 pub use cdcx_postgres as postgres;

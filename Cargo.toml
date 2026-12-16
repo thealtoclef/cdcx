@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cdcx", "crates/cdcx-core", "crates/cdcx-postgres", "crates/cdcx-python"]
+members = ["crates/cdcx", "crates/cdcx-core", "crates/cdcx-mysql", "crates/cdcx-postgres", "crates/cdcx-python"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,7 +15,7 @@ arrow-cast = "60.2"
 pg_interval = "0.6.0"
 arrow-schema = { version = "60.2", features = ["canonical_extension_types"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 thiserror = "2"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
@@ -27,11 +27,20 @@ postgres-replication = { git = "https://github.com/MaterializeInc/rust-postgres"
 rustls = { version = "0.23.37", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 testcontainers = "0.29.2"
-testcontainers-modules = { version = "0.16", features = ["postgres"] }
+# the binlog stream and its event decoding (mysql_common), on rustls with aws-lc-rs as for Postgres; pinned to a
+# commit for its fix of verify_identity=false under current rustls, which no release has yet
+mysql_async = { git = "https://github.com/blackbeam/mysql_async", rev = "f5fe460cc6cc29538077ca94261935ee077d069a", default-features = false, features = ["binlog", "default-rustls"] }
+# the protocol types mysql_async re-exports only in part, such as tagged GTIDs; the version mysql_async uses
+mysql_common = { version = "0.38.2", default-features = false, features = ["binlog"] }
+# finds the tables a DDL statement in the binlog changes; a fork, pinned to a commit, for the MySQL ALTER TABLE
+# operations upstream does not parse yet (partition maintenance, table options, CONVERT TO CHARACTER SET)
+sqlparser = { git = "https://github.com/thealtoclef/datafusion-sqlparser-rs", rev = "422508bb145cab8e905751e528c055f44f681878" }
+testcontainers-modules = { version = "0.16", features = ["mysql", "postgres"] }
 pyo3 = "0.30.1"
 pyo3-arrow = "0.21.0"
 cdcx = { path = "crates/cdcx" }
 cdcx-core = { path = "crates/cdcx-core" }
+cdcx-mysql = { path = "crates/cdcx-mysql" }
 cdcx-postgres = { path = "crates/cdcx-postgres" }
 
 [workspace.lints.rust]

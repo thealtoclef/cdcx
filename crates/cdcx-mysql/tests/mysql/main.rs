@@ -1,0 +1,9 @@
+//! integration tests against MySQL; each test starts its own container, so Docker must be running
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod fixture;
+mod guard;
+mod read;
+mod schema;
+mod snapshot;
+mod tls;

@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from typing import Literal
 
 import pyarrow as pa
 
@@ -7,6 +8,16 @@ from cdcx._types import SnapshotChunk
 __version__: str
 
 class CdcxError(RuntimeError): ...
+
+class MysqlChanges(Iterator[tuple[tuple[str, str], pa.RecordBatch, str]]):
+    @property
+    def position(self) -> str | None: ...
+    def __iter__(self) -> MysqlChanges: ...
+    def __next__(self) -> tuple[tuple[str, str], pa.RecordBatch, str]: ...
+
+class MysqlSnapshot(Iterator[pa.RecordBatch]):
+    def __iter__(self) -> MysqlSnapshot: ...
+    def __next__(self) -> pa.RecordBatch: ...
 
 class PostgresChanges(Iterator[tuple[tuple[str, str], pa.RecordBatch, str]]):
     @property
@@ -40,3 +51,20 @@ def postgres_plan_snapshot(
 def postgres_snapshot(
     *, connection: str, chunk: SnapshotChunk, batch_rows: int = 10_000, batch_bytes: int = 1 << 30
 ) -> PostgresSnapshot: ...
+def mysql_current_position(*, connection: str, kind: Literal["file", "gtid"]) -> str: ...
+def mysql_read(
+    *,
+    connection: str,
+    tables: list[tuple[str, str]],
+    start: str,
+    stop: str,
+    server_id: int,
+    batch_rows: int = 10_000,
+    batch_bytes: int = 1 << 30,
+) -> MysqlChanges: ...
+def mysql_plan_snapshot(
+    *, connection: str, table: tuple[str, str], chunk_rows: int = 100_000
+) -> list[SnapshotChunk]: ...
+def mysql_snapshot(
+    *, connection: str, chunk: SnapshotChunk, batch_rows: int = 10_000, batch_bytes: int = 1 << 30
+) -> MysqlSnapshot: ...

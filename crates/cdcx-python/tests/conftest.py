@@ -1,10 +1,12 @@
-"""Integration fixtures: one Postgres container per test session, started by testcontainers."""
+"""Integration fixtures: one Postgres and one MySQL container per test session, started by testcontainers."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 
 import pytest
+from testcontainers.community.mysql import MySqlContainer
 from testcontainers.community.postgres import PostgresContainer
 
 
@@ -45,3 +47,38 @@ def pg() -> Iterator[Postgres]:
     )
     with container:
         yield Postgres(container)
+
+
+class Mysql:
+    def __init__(self, container: MySqlContainer) -> None:
+        self.container = container
+        host = container.get_container_host_ip()
+        port = container.get_exposed_port(3306)
+        self.connection = f"mysql://root:{container.root_password}@{host}:{port}/{container.dbname}"
+
+    def sql(self, statement: str) -> str:
+        result = self.container.exec(
+            [
+                "mysql",
+                "-uroot",
+                f"-p{self.container.root_password}",
+                "-D",
+                self.container.dbname,
+                "-N",
+                "-B",
+                "-e",
+                statement,
+            ]
+        )
+        output = result.output.decode()
+        if result.exit_code != 0:
+            raise RuntimeError(f"{statement}: {output}")
+        # the client warns that a password on the command line is insecure
+        return "\n".join(line for line in output.splitlines() if not line.startswith("mysql: [Warning]")).strip()
+
+
+@pytest.fixture(scope="session")
+def my() -> Iterator[Mysql]:
+    tag = os.environ.get("CDCX_TEST_MYSQL", "9.7")
+    with MySqlContainer(f"mysql:{tag}", username="root", password="test") as container:
+        yield Mysql(container)

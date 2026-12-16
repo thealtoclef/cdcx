@@ -1,0 +1,36 @@
+# A MySQL read takes and returns a binlog file position or a GTID set, chosen by the caller
+
+A MySQL position is either a binlog file and offset, which names a point on one server, or a GTID set, which names
+the transactions read and holds across a failover. GTIDs are not on everywhere: MySQL 8.4 ships with
+`gtid_mode=OFF`, 9.5 and later with `ON`; Cloud SQL turns them on, RDS leaves 8.4 at `OFF_PERMISSIVE`, and Azure
+turns them on only with high availability. cdcx assumes default source configuration, so it cannot require them.
+
+## Considered Options
+
+- File positions only; GTID sets only; or both, the kind chosen by the caller.
+
+## Decision
+
+`MysqlPosition` is `File(BinlogFile)` or `Gtid(GtidSet)`, written `file:binlog.000003:1234` or
+`gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5` (with tags, and every server's set). A read's start and stop are
+of the same kind, and it returns the same kind. `current_position` returns the server's end of the binlog as the
+kind asked for, from `SHOW BINARY LOG STATUS`, which writes both from one statement.
+
+Positions order only partly: file positions by the file's sequence number then the offset, GTID sets by inclusion.
+The core `Position` trait asks for `PartialOrd`, and a start not before its stop is an invalid range.
+
+Before streaming, a read checks the server and fails naming the setting: `log_bin` on, `binlog_format=ROW`,
+`binlog_row_image=FULL` and `binlog_row_value_options` empty (each MySQL's default), and `gtid_mode=ON` for a GTID
+read. It fails when the stop is past the server's end of the binlog, and when the start was purged (its file is
+no longer listed, or `gtid_purged` holds a transaction it does not).
+
+The dump is non-blocking: the server ends it at the end of the binlog, so a read never waits for new events. Each
+transaction starts with a GTID event (an anonymous one without GTIDs); the read ends at the first transaction
+that begins at or past a stop file position, or whose GTID a stop set does not hold. Each row's `_cdc_position` is its event's place as one number, the file's sequence
+number above the 32-bit offset (a binlog file is at most 1 GiB), so rows order within the server.
+
+## Consequences
+
+- A caller on a server with GTIDs can resume after a failover; one without reads by file position.
+- A file position is only valid on the server that wrote it; the caller chooses the kind once per source.
+- A `server_id` is required on every read: it must be unique among the server's replicas and concurrent reads.

@@ -3,6 +3,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 mod glue;
+mod mysql;
 mod postgres;
 
 create_exception!(
@@ -37,6 +38,12 @@ fn _cdcx(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(postgres::postgres_read, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_plan_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_snapshot, module)?)?;
+    module.add_function(wrap_pyfunction!(mysql::mysql_current_position, module)?)?;
+    module.add_function(wrap_pyfunction!(mysql::mysql_read, module)?)?;
+    module.add_function(wrap_pyfunction!(mysql::mysql_plan_snapshot, module)?)?;
+    module.add_function(wrap_pyfunction!(mysql::mysql_snapshot, module)?)?;
+    module.add_class::<mysql::MysqlChanges>()?;
+    module.add_class::<mysql::MysqlSnapshotRows>()?;
     module.add_class::<postgres::PostgresChanges>()?;
     module.add_class::<postgres::PostgresSnapshotRows>()?;
     Ok(())
