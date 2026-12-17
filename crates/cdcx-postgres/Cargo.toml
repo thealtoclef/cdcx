@@ -1,6 +1,6 @@
 [package]
 name = "cdcx-postgres"
-description = "cdcx source for Postgres: pgoutput logical replication and primary key range snapshots"
+description = "cdcx source for Postgres: pgoutput logical replication and row identity range snapshots"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

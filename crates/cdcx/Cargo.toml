@@ -1,6 +1,6 @@
 [package]
 name = "cdcx"
-description = "Bounded change data capture reader for Postgres, MySQL and Spanner, yielding Arrow record batches"
+description = "Bounded change data capture reader for databases, yielding Arrow record batches"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

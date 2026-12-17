@@ -1,6 +1,6 @@
 [package]
 name = "cdcx-mysql"
-description = "cdcx source for MySQL: binlog row events and primary key range snapshots"
+description = "cdcx source for MySQL: binlog row events and row identity range snapshots"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

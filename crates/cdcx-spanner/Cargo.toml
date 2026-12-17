@@ -1,6 +1,6 @@
 [package]
 name = "cdcx-spanner"
-description = "cdcx source for Spanner: change stream records and primary key range snapshots"
+description = "cdcx source for Spanner: change stream records and row identity range snapshots"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
