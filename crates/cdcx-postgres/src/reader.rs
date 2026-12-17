@@ -20,9 +20,9 @@ use super::session::{
 };
 use super::table::{Relation, RowChange, TableBuffer};
 use super::types::TypeCatalog;
-use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Failure, Operation, RelationMap, TableRef};
+use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Failure, Operation, ReadTally, RelationMap, TableRef};
 
-use crate::{Error, Result};
+use crate::{Error, LOG_TARGET, Result};
 use cdcx_core::Error as CoreError;
 
 /// Microseconds between the Unix epoch and the Postgres epoch (2000-01-01).
@@ -171,6 +171,8 @@ pub struct PostgresReader {
     position: Lsn,
     stopping: bool,
     failure: Failure,
+    /// what the read yielded, for the summary logged when it ends
+    tally: ReadTally,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,6 +231,15 @@ impl PostgresReader {
                 source,
             });
         }
+        tracing::info!(
+            target: LOG_TARGET,
+            slot = %options.slot,
+            publication = %options.publication,
+            start = %options.start,
+            stop = %options.stop,
+            tables = options.tables.len(),
+            "Read started"
+        );
         Ok(Self {
             stream: Some(stream),
             connection: Some(task),
@@ -248,6 +259,7 @@ impl PostgresReader {
             transaction: None,
             stopping: false,
             failure: Failure::default(),
+            tally: ReadTally::start(),
         })
     }
 
@@ -286,7 +298,20 @@ impl PostgresReader {
                 return Ok(Some(batch));
             }
             if self.stopping {
+                // cleared once closed, so a call cancelled while closing closes again, and a later call returns
+                // `None` without ending the read again
                 self.close().await;
+                self.stopping = false;
+                tracing::info!(
+                    target: LOG_TARGET,
+                    slot = %self.options.slot,
+                    position = %self.position,
+                    batches = self.tally.batches(),
+                    rows = self.tally.rows(),
+                    bytes = self.tally.bytes(),
+                    elapsed_ms = self.tally.elapsed().as_millis(),
+                    "Read ended"
+                );
                 return Ok(None);
             }
             let Some(stream) = self.stream.as_mut() else {
@@ -373,6 +398,7 @@ impl PostgresReader {
                     // it started, so one catalog read after the start holds every type the read can meet
                     Err(Error::UnknownType { .. }) => {
                         if !self.catalog_reread {
+                            tracing::debug!(target: LOG_TARGET, %table, "Reading the type catalog again for a type it lacked");
                             self.catalog = read_type_catalog(self.catalog_client().await?).await?;
                             self.catalog_reread = true;
                         }
@@ -397,6 +423,12 @@ impl PostgresReader {
                     .get(&table)
                     .is_some_and(|buffered| **buffered.rows.relation() != *relation)
                 {
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        %table,
+                        lsn = %Lsn::from(lsn),
+                        "Table definition changed, starting a new batch"
+                    );
                     self.flush_table(&table)?;
                 }
                 self.relations.announce(u64::from(body.rel_id()), relation);
@@ -449,6 +481,7 @@ impl PostgresReader {
                     let Some(relation) = self.relations.get(u64::from(*rel_id), Lsn::from(lsn))? else {
                         continue;
                     };
+                    tracing::info!(target: LOG_TARGET, table = %relation.table, lsn = %Lsn::from(lsn), "Read a truncate");
                     let nulls: Vec<TupleData> = (0..relation.column_count()).map(|_| TupleData::Null).collect();
                     self.append(*rel_id, lsn, Operation::Truncate, &nulls, None)?;
                 }
@@ -565,6 +598,13 @@ impl PostgresReader {
         if let Some(mut connection) = self.connection.take()
             && tokio::time::timeout(CLOSE_TIMEOUT, &mut connection).await.is_err()
         {
+            // the slot stays active until the server sees the socket close, so the next read may wait for it
+            tracing::warn!(
+                target: LOG_TARGET,
+                slot = %self.options.slot,
+                timeout_ms = CLOSE_TIMEOUT.as_millis(),
+                "Replication connection did not close in time, stopping it"
+            );
             connection.abort();
         }
         if let Some((client, task)) = self.catalog_session.take() {
@@ -584,6 +624,16 @@ impl BatchStream for PostgresReader {
         let next = self.read_next_batch().await;
         if self.failure.record(&next) {
             self.release();
+        }
+        if let Ok(Some(batch)) = &next {
+            self.tally.count(batch);
+            tracing::debug!(
+                target: LOG_TARGET,
+                table = %batch.table(),
+                rows = batch.batch().num_rows(),
+                position = %batch.position(),
+                "Yielded a batch"
+            );
         }
         next
     }
@@ -658,6 +708,7 @@ async fn check_slot(client: &Client, options: &ReadOptions) -> Result<()> {
         quote_literal(&options.slot)
     );
     let started = Instant::now();
+    let mut waiting = false;
     let confirmed = loop {
         let rows = simple_query(client, &query).await?;
         let row = rows.into_iter().next().ok_or_else(|| Error::SlotNotFound {
@@ -683,7 +734,19 @@ async fn check_slot(client: &Client, options: &ReadOptions) -> Result<()> {
                     waited_ms: started.elapsed().as_millis(),
                 });
             }
-            Some(_) => tokio::time::sleep(SLOT_POLL_INTERVAL).await,
+            Some(pid) => {
+                if !waiting {
+                    waiting = true;
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        slot = %options.slot,
+                        %pid,
+                        slot_wait_ms = options.slot_wait.as_millis(),
+                        "Waiting for another session to release the slot"
+                    );
+                }
+                tokio::time::sleep(SLOT_POLL_INTERVAL).await;
+            }
         }
     };
     // a slot that has not confirmed anything yet streams from wherever it was created

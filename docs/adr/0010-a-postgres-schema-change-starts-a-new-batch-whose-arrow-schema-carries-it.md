@@ -26,7 +26,7 @@ requested name to its OID when it starts, and fails naming the table if none exi
 table renamed or moved to another schema during a read, or after the read's start position but before the read,
 keeps its OID, so its changes are read in full under the requested name. The next read uses the new name. A
 stream table with another OID but a requested name is a table dropped and created again under that name: its
-changes cannot be told apart from the requested table's by name, so the read fails naming both, and the caller
+changes cannot be told apart from the requested table's by name, so the read fails naming the table and the other relation's OID, and the caller
 takes a new snapshot.
 
 Types are resolved from a catalog read when the read starts. A column whose type is not in it, such as a new enum
@@ -48,4 +48,5 @@ and decoding then applies it to older rows: their values are read with the wrong
 - A consumer that wants a schema change event derives it by comparing a table's batch schemas.
 - A change of a column's type yields batches of one table with different types for the column; the consumer
   decides how to merge them.
-- A read opens a second, short connection to the source when it starts, and again only when a type is new.
+- A read opens a second, short connection to the source when it starts, and one more, kept until the read ends,
+  only when a Relation message needs the catalog: a new type, or the key of a table that logs full old rows.

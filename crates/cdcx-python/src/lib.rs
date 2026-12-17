@@ -18,19 +18,58 @@ pub(crate) fn to_py_err(err: impl std::fmt::Display) -> PyErr {
     CdcxError::new_err(err.to_string())
 }
 
-/// One worker thread per read: the status task and the connection keep running while Python holds a batch,
-/// and the thread ends with the runtime.
-pub(crate) fn new_runtime() -> PyResult<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("cdcx-read")
-        .enable_all()
-        .build()
-        .map_err(|e| CdcxError::new_err(format!("Cannot start the async runtime: {e}")))
+/// A runtime for one call or one read, with one worker thread: the read's background work (a Postgres status task,
+/// the connection) keeps running while Python holds a batch, and the thread ends with the runtime.
+pub(crate) struct AsyncRuntime(Option<tokio::runtime::Runtime>);
+
+impl AsyncRuntime {
+    pub(crate) fn new() -> PyResult<Self> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("cdcx-read")
+            .enable_all()
+            .build()
+            .map(|runtime| Self(Some(runtime)))
+            .map_err(|e| CdcxError::new_err(format!("Cannot start the async runtime: {e}")))
+    }
+
+    /// Runs a future to its end with the GIL released, its error raised as `CdcxError`.
+    pub(crate) fn run<T, E>(&self, py: Python<'_>, future: impl Future<Output = Result<T, E>> + Send) -> PyResult<T>
+    where
+        T: Send,
+        E: std::fmt::Display + Send,
+    {
+        let runtime = self
+            .0
+            .as_ref()
+            .ok_or_else(|| CdcxError::new_err("The async runtime has shut down"))?;
+        py.detach(|| runtime.block_on(future)).map_err(to_py_err)
+    }
+}
+
+impl Drop for AsyncRuntime {
+    fn drop(&mut self) {
+        // shutting down waits for the worker thread, and a worker logging an event takes the GIL to hand it to
+        // Python, so the GIL is released while it waits
+        if let Some(runtime) = self.0.take() {
+            Python::attach(|py| py.detach(|| drop(runtime)));
+        }
+    }
+}
+
+/// Sends the events cdcx logs to Python's `logging`, on the logger named by each event's target, `cdcx.<engine>`. No tracing subscriber is installed in Python, so tracing emits each event as a `log` record,
+/// which this logger hands to Python. Levels are looked up on every record rather than cached, so logging
+/// configured after the import applies too; cdcx logs a few records per batch, never per row.
+fn install_logging(py: Python<'_>) -> PyResult<()> {
+    pyo3_log::Logger::new(py, pyo3_log::Caching::Nothing)?
+        .install()
+        .map(|_| ())
+        .map_err(|e| CdcxError::new_err(format!("Cannot forward cdcx's logs to Python logging: {e}")))
 }
 
 #[pymodule]
 fn _cdcx(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    install_logging(module.py())?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add("CdcxError", module.py().get_type::<CdcxError>())?;
     module.add_function(wrap_pyfunction!(postgres::postgres_prepare, module)?)?;

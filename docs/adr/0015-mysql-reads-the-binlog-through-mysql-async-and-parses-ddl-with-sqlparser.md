@@ -21,7 +21,8 @@ DDL is parsed with `sqlparser`'s MySQL dialect: it is the parser DataFusion, Mat
 build on, and it returns a typed tree of `ALTER TABLE` operations. `polyglot` translates SQL between dialects, parses
 fewer MySQL `ALTER TABLE` forms and returns nothing, without an error, for a statement in a version comment;
 matching by hand is the parser cdcx must not write. Only statements whose first two words make them table DDL
-(`ALTER TABLE`, `RENAME TABLE`, `CREATE TABLE`, `DROP TABLE`, `DROP DATABASE`, `TRUNCATE`) are parsed.
+(`ALTER TABLE`, `RENAME TABLE`, `CREATE TABLE`, `DROP TABLE`, `DROP DATABASE` or `DROP SCHEMA`, `TRUNCATE`) are
+parsed; a statement that does not tokenize is parsed as an `ALTER TABLE`, whose parse fails naming it.
 
 Upstream `sqlparser` does not parse MySQL's partition operations and options, table options, `CONVERT TO
 CHARACTER SET`, `FORCE`, index renames and visibility, tablespace operations, or columns added in parentheses.

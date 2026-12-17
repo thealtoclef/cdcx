@@ -29,9 +29,9 @@ A live server replies within a second, so a stream silent for 60 seconds, the se
 `wal_sender_timeout`, has a dead connection: a network that drops packets without closing the socket would
 otherwise leave the read waiting forever. The read fails naming the position it reached.
 
-A read that ends, or fails, closes its connection by dropping the client, which sends Terminate so the server
-ends the session at once, and waits up to five seconds for the connection to close before it stops it. Every
-plain connection cdcx opens closes the same way.
+A read that ends drops both halves of its stream, which ends the session, and waits up to five seconds for the
+connection to close before it stops it; a read that fails stops its connections at once. Every plain connection
+cdcx opens closes by dropping its client, which sends Terminate.
 
 Before starting, the reader waits for the slot's `active_pid` to clear, checking every 100 milliseconds for up to
 `slot_wait`. It then starts, or fails with an error naming the slot and the process holding it. It never

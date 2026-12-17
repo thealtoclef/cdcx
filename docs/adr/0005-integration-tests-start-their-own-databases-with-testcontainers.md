@@ -12,16 +12,15 @@ coupled the tests to each other.
 
 ## Decision
 
-The tests start their databases with testcontainers: `testcontainers` and `testcontainers-modules` in Rust,
-`testcontainers` in Python, as test-only dependencies.
+The tests start their databases with testcontainers, as test-only dependencies, in Rust and in Python.
 
-- Rust: every integration test starts its own Postgres container (`postgres:18`, the newest major, with
-  `wal_level=logical`), which the test drops when it ends. `CDCX_TEST_POSTGRES` names another image tag, so the
-  suite runs against every supported major (15 to 18); a test of a feature newer than the server returns early. testcontainers-rs has no reaper, so a container shared through a static would
-  outlive the test process.
-- Python: one Postgres container per test session, through a session-scoped pytest fixture. The tests use
-  distinct table, slot and publication names. Python's testcontainers removes the container when the session
-  ends.
+- Rust: every integration test starts its own container of its engine, which the test drops when it ends.
+  testcontainers-rs has no reaper, so a container shared through a static would outlive the test process. Each
+  engine's tests run against its newest supported version by default; an environment variable `CDCX_TEST_<ENGINE>`
+  names another image tag, so the suite runs against every supported version, and a test of a feature newer than
+  the server returns early.
+- Python: one container per engine for the test session, through session-scoped pytest fixtures. The tests use
+  distinct table, slot and publication names. Python's testcontainers removes the containers when the session ends.
 
 The integration tests run with plain `cargo test` and `pytest`. They need a Docker daemon. When it is not at
 `/var/run/docker.sock` (OrbStack, colima), `DOCKER_HOST` points to it.

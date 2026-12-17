@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, Operation, TableRef};
+use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, Operation, ReadTally, TableRef};
 use futures_util::StreamExt;
 use mysql_async::binlog::events::{
     AnonymousGtidEvent, BinlogEventHeader, Event, EventData, GtidEvent, OptionalMetaExtractor, RowsEventData,
@@ -12,7 +12,7 @@ use mysql_async::binlog::row::BinlogRow;
 use mysql_async::{BinlogStream, BinlogStreamRequest};
 use mysql_common::collations::{Collation, CollationId};
 
-use crate::ddl::{Ddl, parse_ddl};
+use crate::ddl::{ColumnChange, Ddl, is_statement_change, parse_ddl};
 use crate::history::{TableHistory, TableState};
 use crate::position::{BinlogFile, MysqlPosition, PositionKind, gtid_of};
 use crate::session::{
@@ -20,7 +20,7 @@ use crate::session::{
 };
 use crate::table::{Relation, TableBuffer};
 use crate::types::{Cell, MysqlType};
-use crate::{Error, Result};
+use crate::{Error, LOG_TARGET, Result};
 
 /// How long the binlog stream may stay silent before the read fails. A read ends at the end of the binlog, which
 /// the server reports at once, so only a dead connection stays silent this long.
@@ -75,8 +75,8 @@ pub struct MysqlReader {
     ddl_positions: HashMap<u64, BinlogFile>,
     /// the requested table each binlog table id maps, with its columns then, or `None` for a table the read skips
     table_ids: HashMap<u64, Option<(TableRef, Arc<Relation>)>>,
-    /// whether the transaction began with a `BEGIN` query, which an XID event or a `COMMIT` query ends; a DDL
-    /// statement is a transaction of its own, without either
+    /// whether the transaction began with a `BEGIN` or `XA START` query, which an XID event, a `COMMIT` or
+    /// `ROLLBACK` query, or an XA prepare ends; a DDL statement is a transaction of its own, without either
     in_begin: bool,
     /// inside an XA transaction, whose rows the binlog writes when it is prepared, not when it commits
     in_xa: bool,
@@ -93,6 +93,10 @@ pub struct MysqlReader {
     commits: u64,
     stopping: bool,
     failure: Failure,
+    /// what the read yielded, for the summary logged when it ends
+    tally: ReadTally,
+    /// row changes written as SQL statements, whose rows the read cannot see: how many, and where the first was
+    statement_changes: (u64, Option<String>),
 }
 
 struct Buffered {
@@ -108,8 +112,8 @@ struct Transaction {
 }
 
 impl MysqlReader {
-    /// Checks the server and the requested tables, reads their columns from the catalog, then streams the binlog
-    /// from `options.start`.
+    /// Checks the server and the requested tables, reads their columns from the catalog, streams the binlog once for
+    /// the DDL to undo, then streams it from `options.start` for rows.
     pub async fn start(connection: &str, options: ReadOptions) -> Result<Self> {
         if options.start.kind() != options.stop.kind() {
             return Err(Error::PositionKinds {
@@ -168,6 +172,14 @@ impl MysqlReader {
         }
 
         let (stream, file) = open_stream(&opts, &options).await?;
+        tracing::info!(
+            target: LOG_TARGET,
+            start = %options.start,
+            stop = %options.stop,
+            tables = options.tables.len(),
+            ddl = ddl_positions.len(),
+            "Read started"
+        );
         Ok(Self {
             stream: Some(stream),
             position: options.start.clone(),
@@ -186,6 +198,8 @@ impl MysqlReader {
             commits: 0,
             stopping: false,
             failure: Failure::default(),
+            tally: ReadTally::start(),
+            statement_changes: (0, None),
         })
     }
 
@@ -200,7 +214,10 @@ impl MysqlReader {
                 return Ok(Some(batch));
             }
             if self.stopping {
+                // the stream is closed after, so a later call returns `None` without ending the read again
+                self.stopping = false;
                 self.close().await;
+                self.log_end();
                 return Ok(None);
             }
             let Some(stream) = self.stream.as_mut() else {
@@ -265,13 +282,26 @@ impl MysqlReader {
                         message,
                     })?;
                     for statement in statements {
-                        if let Ddl::Truncate(table) = statement {
-                            self.truncate(&table, &begin, header.log_pos())?;
+                        match statement {
+                            Ddl::Truncate(table) => self.truncate(&table, &begin, header.log_pos())?,
+                            Ddl::Alter { table, changes } => self.warn_rows_bypassed(&table, &changes, &begin)?,
+                            _ => {}
                         }
+                    }
+                    if is_statement_change(&sql) {
+                        self.count_statement_change(&begin);
                     }
                     if !self.in_begin {
                         self.commit(header.log_pos());
                     }
+                }
+            }
+            // a `LOAD DATA` a session logged as SQL, with the file's contents in the events before it
+            EventData::ExecuteLoadQueryEvent(_) => {
+                let begin = self.begin_of(&header);
+                self.count_statement_change(&begin);
+                if !self.in_begin {
+                    self.commit(header.log_pos());
                 }
             }
             EventData::TableMapEvent(table_map) => {
@@ -394,9 +424,9 @@ impl MysqlReader {
                 CharsetFailure::Unreadable { column, charset } => Error::Decode {
                     table: table.to_string(),
                     column,
-                    position: self.at(log_pos),
+                    position: format!("binlog position {}", self.at(log_pos)),
                     message: format!(
-                        "its values were written in character set {charset}; cdcx reads utf8mb4, utf8mb3 and ascii, so \
+                        "its values were written in character set {charset}; cdcx reads utf8mb4, utf8mb3 and ascii, and binary values that hold UTF-8, so \
                          take a new snapshot of the table and read its changes from after its conversion"
                     ),
                 },
@@ -407,11 +437,80 @@ impl MysqlReader {
         Ok(())
     }
 
+    /// Warns of an `ALTER TABLE` that adds or removes rows of a requested table without writing them, such as a
+    /// `DROP PARTITION`, or an `EXCHANGE PARTITION` with a requested table: the read yields nothing for it, so the
+    /// destination keeps rows the table no longer holds.
+    fn warn_rows_bypassed(&self, name: &TableRef, changes: &[ColumnChange], begin: &BinlogFile) -> Result<()> {
+        // the tables as they were before the statement, which may rename the table too
+        let before = begin.as_u64()?.saturating_sub(1);
+        for change in changes {
+            let ColumnChange::RowsBypassed { operation, exchanged } = change else {
+                continue;
+            };
+            for table in std::iter::once(name)
+                .chain(exchanged)
+                .filter_map(|name| self.requested_at(name, before))
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    %table,
+                    position = %begin,
+                    %operation,
+                    "Rows left or entered the table without binlog rows, so the read yields none for them; take a \
+                     new snapshot of the table"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The requested table that existed under `name` at `position`, whether or not its columns then can be told: a
+    /// statement that moves rows, not columns, does not need them.
+    fn requested_at(&self, name: &TableRef, position: u64) -> Option<&TableRef> {
+        self.histories.iter().find_map(|history| match history.at(position) {
+            TableState::Present(relation) if relation.table == *name => Some(&history.requested),
+            TableState::Unknown { name: then, .. } if then == name => Some(&history.requested),
+            _ => None,
+        })
+    }
+
+    /// Counts a row change written as SQL, whose rows the read cannot yield, for the warning at the read's end.
+    fn count_statement_change(&mut self, begin: &BinlogFile) {
+        let (count, first) = &mut self.statement_changes;
+        *count += 1;
+        first.get_or_insert_with(|| begin.to_string());
+    }
+
+    /// Logs the read's summary, and warns once of the row changes written as SQL statements it passed over.
+    fn log_end(&self) {
+        let (count, first) = &self.statement_changes;
+        if let Some(first) = first {
+            tracing::warn!(
+                target: LOG_TARGET,
+                statements = count,
+                first = %first,
+                "Row changes were logged as SQL statements by a session with binlog_format STATEMENT or MIXED, so \
+                 their rows are not in the binlog; keep every session in ROW format and take a new snapshot of the \
+                 tables they changed"
+            );
+        }
+        tracing::info!(
+            target: LOG_TARGET,
+            position = %self.position,
+            batches = self.tally.batches(),
+            rows = self.tally.rows(),
+            bytes = self.tally.bytes(),
+            elapsed_ms = self.tally.elapsed().as_millis(),
+            "Read ended"
+        );
+    }
+
     /// A truncate of a requested table, as a row without data.
     fn truncate(&mut self, name: &TableRef, begin: &BinlogFile, log_pos: u32) -> Result<()> {
         let Some((table, relation)) = self.resolve(name, begin)? else {
             return Ok(());
         };
+        tracing::info!(target: LOG_TARGET, %table, position = %begin, "Read a truncate");
         let transaction = self
             .transaction
             .clone()
@@ -491,7 +590,8 @@ impl MysqlReader {
         Ok(())
     }
 
-    /// A row's position: the binlog file's sequence number above the offset of the event that holds it.
+    /// A row's position: the binlog file's sequence number above the offset where the event that holds it ends (its
+    /// header's `log_pos`).
     fn row_position(&self, log_pos: u32) -> Result<u64> {
         BinlogFile {
             file: self.file.clone(),
@@ -518,7 +618,7 @@ impl MysqlReader {
                 column.mysql_type.decode_binlog(value).map_err(|message| Error::Decode {
                     table: table.to_string(),
                     column: column.name.clone(),
-                    position: self.at(log_pos),
+                    position: format!("binlog position {}", self.at(log_pos)),
                     message,
                 })
             })
@@ -613,7 +713,9 @@ impl MysqlReader {
     async fn close(&mut self) {
         if let Some(stream) = self.stream.take() {
             // a failed goodbye leaves nothing behind: the server ends the dump when the socket closes
-            let _ = stream.close().await;
+            if let Err(error) = stream.close().await {
+                tracing::debug!(target: LOG_TARGET, %error, "Binlog stream goodbye failed");
+            }
         }
     }
 
@@ -640,6 +742,16 @@ impl BatchStream for MysqlReader {
         let next = self.read_next_batch().await;
         if self.failure.record(&next) {
             self.stream = None;
+        }
+        if let Ok(Some(batch)) = &next {
+            self.tally.count(batch);
+            tracing::debug!(
+                target: LOG_TARGET,
+                table = %batch.table(),
+                rows = batch.batch().num_rows(),
+                position = %batch.position(),
+                "Yielded a batch"
+            );
         }
         next
     }
@@ -710,12 +822,14 @@ async fn scan_ddl(
     let (mut stream, mut file) = open_stream(opts, options).await?;
     let end_key = end.as_u64()?;
     let mut ddl = Vec::new();
+    // where the scan reached, to name in an error: the end of the last event it read
+    let mut reached = options.start.to_string();
     let scanned = async {
         while let Some(event) = tokio::time::timeout(INACTIVITY_TIMEOUT, stream.next())
             .await
             .map_err(|_| Error::StreamSilent {
                 seconds: INACTIVITY_TIMEOUT.as_secs(),
-                position: options.start.to_string(),
+                position: reached.clone(),
             })?
         {
             let event = event.map_err(|source| Error::Mysql {
@@ -727,6 +841,9 @@ async fn scan_ddl(
                 file: file.clone(),
                 offset: u64::from(header.log_pos()).saturating_sub(u64::from(header.event_size())),
             };
+            if header.log_pos() != 0 {
+                reached = format!("{file}:{}", header.log_pos());
+            }
             match event.read_data() {
                 Ok(Some(EventData::RotateEvent(rotate))) => file = rotate.name().into_owned(),
                 Ok(Some(EventData::QueryEvent(query))) => {
@@ -763,7 +880,9 @@ async fn scan_ddl(
     }
     .await;
     // a failed goodbye leaves nothing behind: the server ends the dump when the socket closes
-    let _ = stream.close().await;
+    if let Err(error) = stream.close().await {
+        tracing::debug!(target: LOG_TARGET, %error, "Binlog stream goodbye failed");
+    }
     scanned.map(|()| ddl)
 }
 

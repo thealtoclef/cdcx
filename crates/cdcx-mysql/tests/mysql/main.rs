@@ -3,6 +3,7 @@
 
 mod fixture;
 mod guard;
+mod log;
 mod read;
 mod schema;
 mod snapshot;

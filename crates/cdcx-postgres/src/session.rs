@@ -44,9 +44,12 @@ pub(crate) async fn connect(config: &Config) -> Result<(Client, JoinHandle<()>)>
             context: "connecting".to_owned(),
             source,
         })?;
-    // the connection ends with the client; its error surfaces through the client's next call
+    // the connection ends with the client. its error reaches no caller: the client's next call fails only as
+    // closed, so the cause is logged here
     let task = tokio::spawn(async move {
-        let _ = connection.await;
+        if let Err(error) = connection.await {
+            tracing::error!(target: crate::LOG_TARGET, %error, "Connection to the source ended with an error");
+        }
     });
     Ok((client, task))
 }
@@ -59,6 +62,12 @@ pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) async fn disconnect(client: Client, mut task: JoinHandle<()>) {
     drop(client);
     if tokio::time::timeout(CLOSE_TIMEOUT, &mut task).await.is_err() {
+        // the server ends the session when it sees the socket close; nothing waits for it
+        tracing::debug!(
+            target: crate::LOG_TARGET,
+            timeout_ms = CLOSE_TIMEOUT.as_millis(),
+            "Connection did not close in time, stopping it"
+        );
         task.abort();
     }
 }

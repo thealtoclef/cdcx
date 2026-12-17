@@ -7,12 +7,11 @@ use cdcx::postgres::{
 use cdcx::{MAX_BATCH_BYTES, SnapshotPlanOptions, TableRef};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
-use tokio::runtime::Runtime;
 
 use crate::glue::{
     ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, change_item, next_batch, table_refs,
 };
-use crate::{CdcxError, new_runtime, to_py_err};
+use crate::{AsyncRuntime, CdcxError, to_py_err};
 
 #[pyfunction]
 #[pyo3(signature = (*, connection, slot, publication, tables))]
@@ -28,10 +27,8 @@ pub(crate) fn postgres_prepare(
         publication,
         tables: table_refs(tables),
     };
-    let runtime = new_runtime()?;
-    let position = py
-        .detach(|| runtime.block_on(prepare(connection, &options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let position = runtime.run(py, prepare(connection, &options))?;
     Ok(position.to_string())
 }
 
@@ -39,17 +36,14 @@ pub(crate) fn postgres_prepare(
 #[pyo3(signature = (*, connection, slot))]
 pub(crate) fn postgres_drop_slot(py: Python<'_>, connection: &str, slot: String) -> PyResult<()> {
     let options = DropSlotOptions { slot };
-    let runtime = new_runtime()?;
-    py.detach(|| runtime.block_on(drop_slot(connection, &options)))
-        .map_err(to_py_err)
+    let runtime = AsyncRuntime::new()?;
+    runtime.run(py, drop_slot(connection, &options))
 }
 
 #[pyfunction]
 pub(crate) fn postgres_current_position(py: Python<'_>, connection: &str) -> PyResult<String> {
-    let runtime = new_runtime()?;
-    let position = py
-        .detach(|| runtime.block_on(current_position(connection)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let position = runtime.run(py, current_position(connection))?;
     Ok(position.to_string())
 }
 
@@ -82,10 +76,8 @@ pub(crate) fn postgres_read(
         batch_bytes,
         slot_wait,
     };
-    let runtime = new_runtime()?;
-    let reader = py
-        .detach(|| runtime.block_on(PostgresReader::start(connection, options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let reader = runtime.run(py, PostgresReader::start(connection, options))?;
     Ok(PostgresChanges {
         runtime,
         reader: Some(reader),
@@ -98,7 +90,7 @@ pub(crate) fn postgres_read(
 pub(crate) struct PostgresChanges {
     // declared before the runtime so the reader drops first, inside a live runtime
     reader: Option<PostgresReader>,
-    runtime: Runtime,
+    runtime: AsyncRuntime,
     position: Option<String>,
 }
 
@@ -123,7 +115,7 @@ impl PostgresChanges {
     }
 }
 
-/// A snapshot chunk as Python returns it: a dict of plain values the caller can store as JSON.
+/// Plans a table's snapshot as a list of chunks, each a dict of plain values the caller can store as JSON.
 #[pyfunction]
 #[pyo3(signature = (*, connection, table, chunk_rows=DEFAULT_CHUNK_ROWS))]
 pub(crate) fn postgres_plan_snapshot(
@@ -136,10 +128,8 @@ pub(crate) fn postgres_plan_snapshot(
         table: TableRef::new(table.0, table.1),
         chunk_rows,
     };
-    let runtime = new_runtime()?;
-    let chunks = py
-        .detach(|| runtime.block_on(plan_snapshot(connection, &options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let chunks = runtime.run(py, plan_snapshot(connection, &options))?;
     Ok(chunks.into_iter().map(Chunk::from).collect())
 }
 
@@ -157,10 +147,8 @@ pub(crate) fn postgres_snapshot(
         batch_rows,
         batch_bytes,
     };
-    let runtime = new_runtime()?;
-    let snapshot = py
-        .detach(|| runtime.block_on(PostgresSnapshot::start(connection, options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let snapshot = runtime.run(py, PostgresSnapshot::start(connection, options))?;
     Ok(PostgresSnapshotRows {
         snapshot: Some(snapshot),
         runtime,
@@ -172,7 +160,7 @@ pub(crate) fn postgres_snapshot(
 pub(crate) struct PostgresSnapshotRows {
     // declared before the runtime so the snapshot drops first, inside a live runtime
     snapshot: Option<PostgresSnapshot>,
-    runtime: Runtime,
+    runtime: AsyncRuntime,
 }
 
 #[pymethods]

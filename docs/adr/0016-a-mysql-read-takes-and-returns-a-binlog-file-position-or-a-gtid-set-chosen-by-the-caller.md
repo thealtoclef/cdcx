@@ -17,7 +17,8 @@ of the same kind, and it returns the same kind. `current_position` returns the s
 kind asked for, from `SHOW BINARY LOG STATUS`, which writes both from one statement.
 
 Positions order only partly: file positions by the file's sequence number then the offset, GTID sets by inclusion.
-The core `Position` trait asks for `PartialOrd`, and a start not before its stop is an invalid range.
+The core `Position` trait asks for `PartialOrd`: a start after its stop, or not comparable to it (two GTID sets
+neither of which holds the other), is an invalid range, and equal positions read nothing.
 
 Before streaming, a read checks the server and fails naming the setting: `log_bin` on, `binlog_format=ROW`,
 `binlog_row_image=FULL` and `binlog_row_value_options` empty (each MySQL's default), and `gtid_mode=ON` for a GTID

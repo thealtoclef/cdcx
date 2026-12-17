@@ -67,7 +67,9 @@ pub(crate) async fn connect(opts: &Opts) -> Result<Conn> {
 
 pub(crate) async fn disconnect(conn: Conn) {
     // a failed goodbye leaves nothing behind: the server ends the session when the socket closes
-    let _ = conn.disconnect().await;
+    if let Err(error) = conn.disconnect().await {
+        tracing::debug!(target: crate::LOG_TARGET, %error, "Connection goodbye failed");
+    }
 }
 
 pub(crate) async fn query_rows(conn: &mut Conn, query: &str) -> Result<Vec<Row>> {

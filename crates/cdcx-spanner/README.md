@@ -7,7 +7,8 @@ supported.
 A read needs a change stream that records whole rows: `value_capture_type` `NEW_ROW` or `NEW_ROW_AND_OLD_VALUES`,
 no `exclude_insert`, `exclude_update` or `exclude_delete`, `partition_mode` unset or
 `IMMUTABLE_KEY_RANGE`, and every requested table watched with all its columns.
-The credentials need `spanner.databases.select` (the `roles/spanner.databaseReader` role) on the database.
+The credentials need `spanner.databases.select`, and for snapshots `spanner.databases.beginReadOnlyTransaction` and
+`spanner.databases.partitionQuery`, on the database; the `roles/spanner.databaseReader` role holds all three.
 
 A connection names the database as `projects/<project>/instances/<instance>/databases/<database>` and its
 credentials: Application Default Credentials, a service account key in Google's JSON form, or the emulator's
@@ -22,11 +23,20 @@ from a start far behind its stop reads that whole stretch of the stream. A snaps
 query of its key range in a strong batch read-only transaction, its partitions executed one after another; with
 `data_boost` set they run on Spanner Data Boost, compute apart from the instance, which needs the
 `spanner.databases.useDataBoost` permission and is billed apart. Planning runs on the instance and reads up to
-`chunk_rows` keys per chunk.
+`chunk_rows + 1` keys per chunk.
+
+## Logging
+
+cdcx logs through `tracing` under the target `cdcx.spanner`; in Python the events arrive on the `logging` logger of
+that name, which has only a `NullHandler` until the application configures logging. An error that is returned (raised
+in Python) is not logged too. WARN is for what the caller must act on that did not fail the operation; INFO marks each
+read and snapshot chunk starting and ending, with what it yielded, and other notable steps; DEBUG is per batch. No
+event holds a row value, a snapshot chunk's bounds, a connection string or a credential.
 
 ## Known limitations and failure cases
 
-Cases cdcx detects fail the read with an error naming the table and position; they are listed only when data is
+Cases cdcx detects fail the read with an error naming what failed and where (the table, column, partition or
+option); they are listed only when data is
 lost even so, or when the caller has to act.
 
 ### Not detected: the read succeeds and the destination diverges
@@ -36,6 +46,7 @@ lost even so, or when the caller has to act.
 | A transaction excluded from change streams (`exclude_txn_from_change_streams`, allowed by `allow_txn_exclusion`) | Nothing | Leave `allow_txn_exclusion` off; take a new snapshot of a table such a transaction changed |
 | A row deleted by a TTL policy, with the stream's `exclude_ttl_deletes` set | Nothing: the delete is left out, as the option asks | Nothing, if the destination keeps expired rows; otherwise leave the option off, and TTL deletes arrive as deletes |
 | A column added with a `DEFAULT`, or a generated column, whose values Spanner fills in for existing rows | Nothing for the existing rows; a generated column is never in a change record, so cdcx leaves it out of snapshots too | Take a new snapshot of the table after adding a column with a default |
+| A table renamed after the read's start, requested by its new name | Its changes before the rename, under the old name, which the read does not request, so it skips them | Take a new snapshot after a rename and read from the position it started at |
 | A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the primary key ordered by `_cdc_position` |
 
 ### Detected or flagged, but data is lost or altered
@@ -43,8 +54,8 @@ lost even so, or when the caller has to act.
 | Case | What cdcx does | What the caller does |
 |---|---|---|
 | A read whose start is older than the stream's retention period (one day by default) | The read fails with Spanner's error | Take a new snapshot and read from the position it started at |
-| A table renamed after the read's start | Its changes arrive under the new name, which the read did not request | Request the table by its new name, and take a new snapshot |
-| A stream changed to record only changed columns, or to leave a requested table's columns out | The read fails before it reads a row, naming the option | Restore the stream's options; take a new snapshot if changes were missed |
+| A table renamed after the read's start, requested by its old name | The read fails before it reads a row, as no table has the name | Request the table by its new name, take a new snapshot, and read from the position it started at |
+| A stream changed to record only changed columns, or to leave a requested table's columns out | The read fails before it reads a row, naming the option, or the table the stream does not watch with all its columns | Restore the stream's options; take a new snapshot if changes were missed |
 | A `TIMESTAMP` written with digits below a microsecond | The digits are dropped, as Arrow's microsecond timestamps hold every year Spanner does | None needed; keep the value in a `STRING` column if they matter |
 | A `PROTO` or `ENUM` column | Read as the serialized message and as the enum's number | Decode them with the proto descriptors |
 | A partition that sends nothing, not even a heartbeat, for 60 seconds | The read fails naming the partition | Retry the read |

@@ -19,22 +19,14 @@ limit). Debezium shares its relational snapshotter and event model across connec
 
 The workspace has a shared crate, `cdcx-core`, and one crate per engine, `cdcx-<engine>`.
 
-`cdcx-core` holds what does not depend on an engine:
-- the change envelope: the table, the operation and the metadata columns every batch carries;
-- the `Position` trait, of the plain value a caller stores, with a text form that parses back;
-- `ColumnType`, the vocabulary every engine maps its types to, which alone decides the Arrow field and its
-  canonical extension type, and decoders of the text forms engines share;
-- batching: the batch size limits, the `BatchStream` trait every change read and snapshot chunk read implements,
-  and the failure that keeps a read failed after its first error;
-- snapshots: the chunk, whose bounds hold each key value as text or NULL, the planner over the `SnapshotSource`
-  trait (read the primary key; read the table's partitions; read the key a chunk's worth of rows further on), the
-  checks that a chunk's key and partition are still those it was planned on, the check that rejects a NULL bound
-  for an engine whose key columns are never NULL, and the sizing of each page to the batch limits;
-- the errors every engine raises, which an engine's error wraps.
+`cdcx-core` holds what does not depend on an engine: the change envelope and its metadata columns, the `Position`
+trait, the `ColumnType` vocabulary that alone decides a column's Arrow field, batching and the `BatchStream` trait
+every read implements, the snapshot planner over the `SnapshotSource` trait with its checks, and the errors every
+engine raises, which an engine's error wraps. Its module documentation lists what it holds.
 
-An engine crate implements these for its engine and holds what differs in kind: decoding its change stream,
-checking the source's setup, mapping its catalog types to `ColumnType`, and the queries that read a chunk. Its
-dependencies (a driver, a protocol crate, a client) stay in it.
+An engine crate implements the core's traits for its engine and holds what differs in kind: decoding its change
+stream, checking the source's setup, mapping its catalog types to `ColumnType`, and the queries that read a chunk.
+Its dependencies (a driver, a protocol crate, a client) stay in it.
 
 `cdcx` re-exports `cdcx-core` and each engine crate as a module. `cdcx-python` shares its glue across engines
 (running a `BatchStream` with the GIL released, the plain values Python passes and receives) and keeps one thin

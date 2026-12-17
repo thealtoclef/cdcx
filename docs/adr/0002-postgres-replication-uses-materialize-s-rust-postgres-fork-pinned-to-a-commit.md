@@ -41,8 +41,8 @@ client.
 
 ## Consequences
 
-- cdcx owns only the bounded-read logic on top of the fork: the stop at a commit boundary, keepalive replies
-  and the standby status that confirms the caller's stored position. Integration tests run it against Postgres
+- cdcx owns only the bounded-read logic on top of the fork: the stop at a commit boundary, and the standby status,
+  sent every second from its own task, which keeps the connection alive and confirms the caller's stored position. Integration tests run it against Postgres
   in Docker.
 - The `cdcx` crate cannot be published to crates.io while it has git dependencies. Python wheels are not
   affected.

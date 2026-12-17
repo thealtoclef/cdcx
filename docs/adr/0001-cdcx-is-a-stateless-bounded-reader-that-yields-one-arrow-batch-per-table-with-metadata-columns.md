@@ -1,6 +1,6 @@
 # cdcx is a stateless bounded reader that yields one Arrow batch per table with metadata columns
 
-cdcx reads change data capture from Postgres, MySQL and Spanner for an external orchestrator. The orchestrator
+cdcx reads change data capture from databases for an external orchestrator. The orchestrator
 already keeps state, because it stores what it loaded, and decides when a table needs a full load. A reader that
 also kept state would duplicate it and could disagree with the orchestrator about where a load stopped. The
 consumer loads Arrow natively, so any per-row work outside Rust is the cost cdcx exists to remove. Each source

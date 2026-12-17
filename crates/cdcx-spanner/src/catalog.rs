@@ -1,4 +1,5 @@
-//! What a read checks in the database's `INFORMATION_SCHEMA` before it starts.
+//! What reads and snapshots query from the database's `INFORMATION_SCHEMA`: the dialect and change stream checks,
+//! a table's columns, and its primary key with the types a key range needs.
 
 use cdcx_core::{KeyColumn, TableRef};
 use google_cloud_spanner::client::DatabaseClient;
@@ -62,8 +63,8 @@ pub(crate) async fn check_dialect(client: &DatabaseClient, database: &str) -> Re
     }
 }
 
-/// Fails unless the change stream records every insert, update and delete of each table with all its columns, in
-/// records that hold whole rows.
+/// Fails unless the change stream records every insert, update and delete (TTL deletes may be excluded) of each
+/// table with all its columns, in records that hold whole rows.
 pub(crate) async fn check_change_stream(client: &DatabaseClient, name: &str, tables: &[TableRef]) -> Result<()> {
     let context = "reading the change stream";
     let streams = query_rows(
@@ -196,7 +197,7 @@ pub(crate) async fn read_columns(client: &DatabaseClient, table: &TableRef) -> R
 }
 
 /// The primary key's columns in key order, each typed as the catalog writes it, with ` NOT NULL` for a column that
-/// cannot be NULL.
+/// cannot be NULL, then ` DESC` for a descending key column.
 pub(crate) async fn read_key(client: &DatabaseClient, table: &TableRef) -> Result<Vec<KeyColumn>> {
     let context = format!("reading the primary key of table {table}");
     let rows = query_rows(

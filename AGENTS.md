@@ -1,8 +1,8 @@
 ## Project Context
-- **Purpose**: cdcx reads change data capture (CDC) streams from Postgres, MySQL and Spanner and returns them as
-  Arrow record batches. It is a bounded reader only: the caller gives a start position and a stop position, and
-  stores the position itself. State belongs to the caller (dlt). For Postgres, cdcx also reads a table snapshot
-  through the same decoder, so snapshot and change batches share one schema; the caller decides when to take it.
+- **Purpose**: cdcx reads change data capture (CDC) streams from databases, one crate per engine, and returns them
+  as Arrow record batches. It is a bounded reader only: the caller gives a start position and a stop position, and
+  stores the position itself. State belongs to the caller (dlt). For every source, cdcx also reads table snapshots
+  through the same decoder, so snapshot and change batches share one schema; the caller decides when to take them.
 - **Tech Stack**: Rust (stable), arrow-rs, PyO3 with maturin and pyo3-arrow for the Python package. Database
   connections on the ecosystem's foundation crates.
 - **Start here**: read `docs/adr/` before any work. It holds the decisions made so far and why.
@@ -20,8 +20,8 @@
 ## Design Rules
 - **Bounded and stateless**: `read(start, stop)` returns the changes between two positions and ends. No state store,
   no scheduling, no background process that outlives a read. A snapshot is a bounded read of one chunk of a table.
-- **Positions are values**: a position is a plain, serializable value the caller keeps (Postgres LSN, MySQL binlog
-  file and offset or GTID set, Spanner partition tokens and watermarks). The reader never persists one.
+- **Positions are values**: a position is a plain, serializable value the caller keeps, in the form its engine
+  writes it. The reader never persists one.
 - **No source acknowledgement beyond what the caller passed**: a Postgres slot is confirmed only up to a position
   the caller says it has stored, never up to what was merely read.
 - **Minimal source impact**: the source serves production traffic; cdcx's effect on it stays as close to zero as
@@ -31,8 +31,8 @@
   parallel query workers, never an unbounded loop of queries. The CPU and I/O of reading the data is unavoidable;
   anything beyond it is a defect.
 - **Default source configuration only**: the source database is not ours to configure. Assume each engine's
-  defaults (Cloud SQL defaults included): MySQL `binlog_row_metadata=MINIMAL`, Postgres `REPLICA IDENTITY DEFAULT`.
-  Never require a server setting beyond what CDC itself needs (logical replication, binlog in ROW format).
+  defaults, managed services' included, and never require a server setting beyond what CDC itself needs. A richer
+  setting the stream shows when it is on may be used when present, never required.
 - **Stand on giants**: depend on well-maintained, widely used crates. Port code (with attribution) only when the
   upstream is unmaintained or barely used. Never write a wire protocol or parser that a sound crate provides.
 - **Explicit, no fallbacks**: no "try A, else B", no auto-discovery, no defaults that change behaviour.
@@ -48,14 +48,18 @@
 - **Naming**: functions are verb + object (`decode_row`, `read_changes`).
 - **Messages are sentence-case**: start with a capital letter, no trailing period.
 - **Comments**: lowercase, explain *why* only. No changelog comments, no block-separator comments.
+- **Logging**: `tracing` events under the crate's target, `cdcx.<engine>`, which is also the Python logger name.
+  An error that is returned is not logged too; ERROR is for an error cdcx handles without returning it, WARN for
+  what the caller must act on that does not fail the operation, INFO per operation, DEBUG per batch or cleanup
+  detail. Never per row or value. Never log a row value, a snapshot chunk's bounds, a connection string or a
+  credential.
 - **No test-only code in `src/`**.
-- **DRY**: what every source shares lives in `cdcx-core` (change envelope, `ColumnType` to Arrow, batching,
-  `BatchStream`, `RelationMap`, the snapshot planner); one crate per engine implements its traits. Add to the core
+- **DRY**: what every source shares lives in `cdcx-core`; one crate per engine implements its traits. Add to the core
   when a second engine needs the same behaviour.
 - **Arguments are named at the call site**: a Python function with two or more parameters takes keyword-only
   parameters (`*` first); one with a single parameter stays positional. Rust has no keyword arguments: a public
-  function that needs more than a connection takes an options struct with named fields (`ReadOptions`,
-  `SnapshotOptions`), never two loose parameters of the same type.
+  function that needs more than a connection takes an options struct with named fields, never two loose parameters
+  of the same type.
 - **Python is typed**: the native module ships a `.pyi` stub that matches the Rust signatures, and `ty check`
   passes on the package and the tests. Tests are typed (`-> None`, typed fixtures) and start with a module
   docstring stating what they test. Every Python module uses `from __future__ import annotations`, except stubs.

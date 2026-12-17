@@ -3,8 +3,9 @@
 //!
 //! The binlog's default minimal row metadata names no column, so the catalog names them; a row written before a
 //! DDL is named by undoing, from the catalog, every DDL written after it, latest first. A DDL that cannot be undone
-//! (a dropped or moved column, an enum or set whose labels changed) leaves the columns before it unknown: a row of
-//! the table written before it fails the read, naming the DDL, rather than being read under the wrong columns.
+//! (a dropped or moved column, a column redefined as an enum or a set, an `ALTER TABLE` that does not parse)
+//! leaves the columns before it unknown: a row of the table written before it fails the read, naming the DDL,
+//! rather than being read under the wrong columns.
 
 use std::sync::Arc;
 
@@ -221,7 +222,7 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
             ));
         }
         ColumnChange::Unknown(reason) => return Err(reason.clone()),
-        ColumnChange::RenameTable(_) | ColumnChange::Other => {}
+        ColumnChange::RenameTable(_) | ColumnChange::Other | ColumnChange::RowsBypassed { .. } => {}
     }
     Ok(())
 }

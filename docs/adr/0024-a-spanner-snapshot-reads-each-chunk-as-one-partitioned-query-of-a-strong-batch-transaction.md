@@ -18,7 +18,7 @@ compute of its own, but only partitioned queries, which have no `ORDER BY` or `L
 
 Each chunk is read in a new strong batch read-only transaction: its key range is one query, `SELECT <columns> FROM
 <table> WHERE <range>`, which Spanner splits with `PartitionQuery`, and the partitions are executed one after
-another, each streamed into batches. `SnapshotOptions::data_boost`, off by default, executes them on Data Boost. All
+another, each streamed into batches. `SnapshotOptions::data_boost` (`data_boost=False` by default in Python) executes them on Data Boost. All
 partitions read at the transaction's timestamp, which becomes every row's `_cdc_commit_ts`, so a chunk is one
 consistent snapshot; a strong read sees every transaction committed before it, so a snapshot started after a change
 read's start misses none of them. Read-only transactions take no lock.

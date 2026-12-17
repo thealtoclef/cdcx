@@ -54,6 +54,13 @@ pub enum Error {
     #[error("Malformed change stream record of partition {partition}: {message}")]
     Record { partition: String, message: String },
 
+    #[error("Malformed change of table {table} committed at {commit}: {message}")]
+    Change {
+        table: String,
+        commit: String,
+        message: String,
+    },
+
     #[error(
         "Partition {partition} of the change stream sent nothing for {seconds} s, though it sends a heartbeat every \
          few seconds; the query is stuck"

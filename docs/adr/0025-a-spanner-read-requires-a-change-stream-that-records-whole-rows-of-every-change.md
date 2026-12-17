@@ -26,4 +26,5 @@ the change.
 ## Consequences
 
 - A database whose stream uses the default capture type needs one `ALTER CHANGE STREAM` before cdcx reads it.
-- A misconfigured stream fails before any row is read, naming the option.
+- A misconfigured stream fails before any row is read, naming the option, or the table it does not watch with
+  all its columns.

@@ -14,7 +14,7 @@ check spreads version knowledge through the code, and every new major adds branc
 ## Decision
 
 cdcx supports Postgres 15 and later: when this was implemented, 15 was the oldest major not past its end of life.
-The tests run 15 to 18. The column list and row filter check runs on every supported server.
+The tests run on 18 by default, and on 15 to 17 through `CDCX_TEST_POSTGRES`. The column list and row filter check runs on every supported server.
 
 A catalog column a newer major added is read as JSON from its row, so one query serves every supported major:
 - A slot is invalidated when its `wal_status` is `lost`, which Postgres sets for every cause of invalidation. The

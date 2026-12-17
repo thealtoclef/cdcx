@@ -25,7 +25,7 @@ a statement misses the rows it moved out, and no other chunk reads them: the sna
 
 `plan_snapshot` asks the source for the table's partitions (`SnapshotSource::read_partitions`) and splits each
 apart by ranges of the primary key, the first chunk of each open at its start and the last open at its end. A table
-that is not partitioned is one range, as before. A chunk carries its partition as a `SnapshotPartition`: its name
+that is not partitioned is one range. A chunk carries its partition as a `SnapshotPartition`: its name
 and its bound, the source's description of which rows it holds.
 
 - Postgres partitions are the leaves of `pg_partition_tree`, named as quoted qualified names

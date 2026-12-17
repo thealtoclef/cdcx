@@ -73,6 +73,8 @@ impl From<Timestamp> for SpannerPosition {
     }
 }
 
+cdcx_core::serialize_as_text!(SpannerPosition);
+
 impl cdcx_core::Position for SpannerPosition {}
 
 #[cfg(test)]
@@ -87,6 +89,15 @@ mod tests {
         assert_eq!(text.parse::<SpannerPosition>().unwrap(), position);
         assert_eq!(position.nanos() % NANOS_PER_SECOND, 123_456_789);
         assert!(text.ends_with('Z'), "{text}");
+    }
+
+    #[test]
+    fn serializes_as_its_text() {
+        let position: SpannerPosition = "2026-12-16T22:45:33.123456789Z".parse().unwrap();
+        let json = serde_json::to_string(&position).unwrap();
+
+        assert_eq!(json, format!("\"{position}\""));
+        assert_eq!(serde_json::from_str::<SpannerPosition>(&json).unwrap(), position);
     }
 
     #[test]

@@ -5,7 +5,6 @@ use std::str::FromStr;
 
 use mysql_async::binlog::events::GtidEvent;
 use mysql_common::packets::{GnoInterval, Sid, Tag};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Error;
 
@@ -327,18 +326,7 @@ impl FromStr for MysqlPosition {
     }
 }
 
-impl Serialize for MysqlPosition {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for MysqlPosition {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
-    }
-}
+cdcx_core::serialize_as_text!(MysqlPosition);
 
 impl cdcx_core::Position for MysqlPosition {}
 

@@ -10,12 +10,12 @@ use super::session::{
 };
 use super::table::{Relation, TableBuffer};
 use cdcx_core::{
-    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, SnapshotChunk,
-    SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key, check_chunk_partition,
-    require_key_values, size_next_page,
+    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, ReadTally,
+    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key,
+    check_chunk_partition, require_key_values, size_next_page,
 };
 
-use crate::{Error, Result};
+use crate::{Error, LOG_TARGET, Result};
 
 /// `_cdc_position` of a snapshot row: before every change, so a change row for the same key sorts after it.
 const SNAPSHOT_POSITION: u64 = 0;
@@ -40,7 +40,7 @@ struct KeyedTable {
     key: Vec<KeyColumn>,
 }
 
-/// Leaf partitions of a table, as qualified names that need no quoting, with their bounds: the tables that hold
+/// Leaf partitions of a table, as qualified names already quoted where needed (`quote_ident`), with their bounds: the tables that hold
 /// its rows. Nested partitioned tables hold none themselves; a table that is not partitioned has no leaves. A
 /// leaf's bound changes only by detaching it, which also takes its rows out of the table.
 const LEAF_PARTITIONS_QUERY: &str = "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname), \
@@ -116,8 +116,9 @@ async fn read_chunk_leaf(
 
 /// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its primary key. It steps
 /// through the key's index one chunk at a time, so each planning query reads at most `chunk_rows` index entries.
-/// The first chunk is open at its start and the last at its end, so rows with keys added after planning are still
-/// read.
+/// A partitioned table is split along its leaf partitions, each chunk reading one leaf. The first chunk of the
+/// table, or of each leaf, is open at its start and the last at its end, so rows with keys added after planning
+/// are still read.
 pub async fn plan_snapshot(connection: &str, options: &SnapshotPlanOptions) -> Result<Vec<SnapshotChunk>> {
     let config = parse_config(connection)?;
     let (client, task) = connect(&config).await?;
@@ -132,7 +133,22 @@ pub async fn plan_snapshot(connection: &str, options: &SnapshotPlanOptions) -> R
     }
     .await;
     disconnect(client, task).await;
+    if let Ok(chunks) = &plan {
+        log_plan(options, chunks);
+    }
     plan
+}
+
+/// Logs a plan's size; its bounds stay out of the log, since key values can be personal data.
+fn log_plan(options: &SnapshotPlanOptions, chunks: &[SnapshotChunk]) {
+    tracing::info!(
+        target: LOG_TARGET,
+        table = %options.table,
+        chunks = chunks.len(),
+        partitions = cdcx_core::count_partitions(chunks),
+        chunk_rows = options.chunk_rows,
+        "Planned a snapshot"
+    );
 }
 
 /// Answers the planning queries of one table on one connection.
@@ -353,6 +369,8 @@ pub struct PostgresSnapshot {
     batch_bytes: usize,
     buffer: String,
     failure: Failure,
+    /// what the chunk yielded, for the summary logged when it ends
+    tally: ReadTally,
 }
 
 impl PostgresSnapshot {
@@ -389,6 +407,12 @@ impl PostgresSnapshot {
                 return Err(err);
             }
         };
+        tracing::info!(
+            target: LOG_TARGET,
+            table = %options.chunk.table,
+            partition = options.chunk.partition.as_ref().map(|partition| partition.name.as_str()),
+            "Snapshot chunk started"
+        );
         Ok(Self {
             client: Some(client),
             connection: Some(task),
@@ -405,6 +429,7 @@ impl PostgresSnapshot {
             batch_bytes: options.batch_bytes,
             buffer: String::new(),
             failure: Failure::default(),
+            tally: ReadTally::start(),
         })
     }
 
@@ -425,13 +450,38 @@ impl PostgresSnapshot {
                 if exhausted {
                     self.close().await;
                 }
-                buffer.finish(()).map(Some)
+                let batch = buffer.finish(())?;
+                self.tally.count(&batch);
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    table = %self.chunk.table,
+                    rows = batch.batch().num_rows(),
+                    "Yielded a batch"
+                );
+                if exhausted {
+                    self.log_end();
+                }
+                Ok(Some(batch))
             }
             None => {
                 self.close().await;
+                self.log_end();
                 Ok(None)
             }
         }
+    }
+
+    fn log_end(&self) {
+        tracing::info!(
+            target: LOG_TARGET,
+            table = %self.chunk.table,
+            partition = self.chunk.partition.as_ref().map(|partition| partition.name.as_str()),
+            batches = self.tally.batches(),
+            rows = self.tally.rows(),
+            bytes = self.tally.bytes(),
+            elapsed_ms = self.tally.elapsed().as_millis(),
+            "Snapshot chunk ended"
+        );
     }
 
     /// The table as the page reads it, and its columns: checked to still be the table, primary key and partition
@@ -556,6 +606,15 @@ impl PostgresSnapshot {
                 bytes: self.batch_bytes,
             },
         );
+        if self.page_rows != limit {
+            tracing::debug!(
+                target: LOG_TARGET,
+                table = %self.chunk.table,
+                from = limit,
+                to = self.page_rows,
+                "Resized the snapshot page"
+            );
+        }
         let exhausted = !full && read < limit;
         Ok(Some((buffer, exhausted)))
     }

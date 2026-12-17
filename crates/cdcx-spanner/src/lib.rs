@@ -16,3 +16,6 @@ pub use position::SpannerPosition;
 pub use reader::{ReadOptions, SpannerReader, current_position};
 pub use session::{Connection, Credentials};
 pub use snapshot::{SnapshotOptions, SpannerSnapshot, plan_snapshot};
+
+/// The target of every event this crate logs; Python's logging receives them on the logger of this name.
+const LOG_TARGET: &str = "cdcx.spanner";

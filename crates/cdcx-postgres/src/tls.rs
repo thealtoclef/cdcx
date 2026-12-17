@@ -207,7 +207,8 @@ impl ServerCertVerifier for AcceptAnyCertificate {
     }
 }
 
-/// Makes a TLS session per connection, checked against the host the connection names.
+/// Makes a TLS session per connection, for the host the connection names; whether the certificate and the host are
+/// checked depends on `sslmode`.
 #[derive(Clone)]
 pub(crate) struct MakeRustlsConnect(Arc<ClientConfig>);
 

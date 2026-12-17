@@ -14,34 +14,30 @@ users write as text (`16/B374D848`).
 
 ## Decision
 
-Each engine is a submodule. A function with two or more parameters takes them all as keyword-only arguments, so
-call sites name every value; a function with one stays positional. `cdcx.postgres` offers:
+Each engine is a submodule of `cdcx`, with the same shape:
 
-- `prepare(*, connection, slot, publication, tables) -> str`, which checks the publication, creates the slot when
-  missing and returns the position the first read starts from.
-- `drop_slot(*, connection, slot)`.
-- `current_position(connection: str) -> str`
-- `read(*, connection, slot, publication, tables, start, stop, slot_wait, stored, batch_rows=10000,
-  batch_bytes=1 << 30)`,
-  which returns a `PostgresChanges` iterator. Each item is `((schema, table), pyarrow.RecordBatch, position)`.
-  Once the read ends, the iterator's `position` attribute holds the position to start the next read from.
-  `slot_wait` is in seconds and has no default: how long a read waits for a slot another session holds is the
-  caller's decision. Nor has `stored`, the position the caller has stored, or `None`: what the slot may discard is
-  the caller's decision too, and a read that forgot it would hold WAL on the source for good.
-- `plan_snapshot(*, connection, table, chunk_rows=100000)`, which returns a list of chunks. A chunk is a dict of
-  plain values (`table`, `key`, `key_types`, `start`, `end`), typed as `SnapshotChunk`, that the caller can store as
-  JSON and pass back as JSON gives it.
-- `snapshot(*, connection, chunk, batch_rows=10000, batch_bytes=1 << 30)`, which returns a `PostgresSnapshot`
-  iterator of `pyarrow.RecordBatch` for one chunk.
+- `current_position` returns the source's current position.
+- `read` returns an iterator of `((schema, table), pyarrow.RecordBatch, position)`; once the read ends, the
+  iterator's `position` attribute holds the position to start the next read from.
+- `plan_snapshot` returns a list of chunks, each a dict of plain values typed as `SnapshotChunk`, which the caller
+  stores as JSON and passes back as JSON gives it.
+- `snapshot` returns an iterator of `pyarrow.RecordBatch` for one chunk.
 
-Tables are `(schema, name)` tuples, because a name can contain a dot. Positions are the engine's text form
-(`str` for Postgres), so the caller stores them as is. `connection` is a libpq connection string.
+An engine adds what its source needs beyond these; Postgres, for example, has `prepare` and `drop_slot` for its
+replication slot. A value whose default would decide something on the source's behalf has no default: a Postgres
+read's `slot_wait` and `stored`, since how long to wait for a slot and what the slot may discard are the caller's
+decisions, and a read that forgot `stored` would hold WAL on the source for good.
+
+A function with two or more parameters takes them all as keyword-only arguments, so call sites name every value;
+a function with one stays positional. Tables are `(schema, name)` tuples, because a name can contain a dot.
+Positions are the engine's text form, so the caller stores them as is. The type stub of the native module is the
+reference for every signature and default.
 
 The iterator blocks. Each `__next__` releases the GIL and drives the read on a tokio runtime with one worker
 thread, owned by the iterator. Work the reader does between two `__next__` calls, such as keeping its connection
 alive, runs on that thread. The runtime ends with the iterator, so no thread outlives a read. Batches cross to
 pyarrow through the Arrow C Data Interface (pyo3-arrow) without a copy. Errors raise `cdcx.CdcxError`, with the
-Rust error's message. The package ships a type stub for its native module, so type checkers see every signature.
+Rust error's message.
 
 ## Consequences
 

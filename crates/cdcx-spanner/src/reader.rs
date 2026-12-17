@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, Operation, TableRef};
+use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, Operation, ReadTally, TableRef};
 use futures_util::stream::{self, SelectAll, Stream, StreamExt};
 use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::result::ResultSet;
@@ -17,7 +17,7 @@ use crate::record::{ChangeRecord, DataChange, RecordColumn, decode_change_record
 use crate::session::{Connection, connect, read_current_time};
 use crate::table::{Relation, RelationColumn, TableBuffer};
 use crate::types::{Cell, SpannerType};
-use crate::{Error, Result, SpannerPosition};
+use crate::{Error, LOG_TARGET, Result, SpannerPosition};
 
 /// How often an idle partition sends a heartbeat, which tells the read that it holds no change up to then.
 const HEARTBEAT_MILLIS: i64 = 5_000;
@@ -98,6 +98,10 @@ pub struct SpannerReader {
     position: SpannerPosition,
     stopping: bool,
     failure: Failure,
+    /// what the read yielded, for the summary logged when it ends
+    tally: ReadTally,
+    /// whether the read logged its end, which it reaches once though later calls return `None` again
+    ended: bool,
 }
 
 impl SpannerReader {
@@ -148,8 +152,18 @@ impl SpannerReader {
             position: options.start,
             stopping: false,
             failure: Failure::default(),
+            tally: ReadTally::start(),
+            ended: false,
             options,
         };
+        tracing::info!(
+            target: LOG_TARGET,
+            change_stream = %reader.options.change_stream,
+            start = %reader.options.start,
+            stop = %reader.options.stop,
+            tables = reader.options.tables.len(),
+            "Read started"
+        );
         reader.open_ready()?;
         Ok(reader)
     }
@@ -173,6 +187,7 @@ impl SpannerReader {
             .add_typed_param("token", token.clone(), types::string())
             .add_typed_param("heartbeat", HEARTBEAT_MILLIS, types::int64())
             .build();
+            tracing::debug!(target: LOG_TARGET, partition = %describe(&token), %start, "Querying a partition");
             self.streams
                 .push(query_partition(self.client.clone(), statement, token));
         }
@@ -238,6 +253,13 @@ impl SpannerReader {
         for children in record.children {
             // the partition sent everything before its children start; they send the rest
             self.lineage.receive(&token, children.start.before())?;
+            tracing::debug!(
+                target: LOG_TARGET,
+                partition = %describe(&token),
+                children = children.partitions.len(),
+                start = %children.start,
+                "A partition announced its children"
+            );
             self.lineage.announce(&token, children.start, children.partitions)?;
         }
         Ok(())
@@ -245,6 +267,7 @@ impl SpannerReader {
 
     /// Ends a partition and queries the partitions whose parents have all ended.
     fn end(&mut self, token: &Token) -> Result<()> {
+        tracing::debug!(target: LOG_TARGET, partition = %describe(token), "A partition ended");
         self.lineage.end(token)?;
         self.open_ready()
     }
@@ -333,7 +356,16 @@ impl SpannerReader {
         };
         let relation = match self.relations.get(table) {
             Some((_, known)) if **known == relation => Arc::clone(known),
-            _ => Arc::new(relation),
+            Some(_) => {
+                tracing::info!(
+                    target: LOG_TARGET,
+                    %table,
+                    commit = %change.commit,
+                    "Table definition changed, starting a new batch"
+                );
+                Arc::new(relation)
+            }
+            None => Arc::new(relation),
         };
         self.relations
             .insert(table.clone(), (change.column_types.clone(), Arc::clone(&relation)));
@@ -375,7 +407,7 @@ impl SpannerReader {
                 column.spanner_type.decode(value).map_err(|message| Error::Decode {
                     table: table.to_string(),
                     column: column.name.clone(),
-                    position: change.commit.to_string(),
+                    position: format!("the change committed at {}", change.commit),
                     message,
                 })
             })
@@ -416,8 +448,9 @@ impl SpannerReader {
     }
 
     /// Yields the buffered rows once they reach a batch's size. It runs only between commit timestamps, when every
-    /// change up to the position is buffered, so no batch's position precedes a row it holds: a commit's changes
-    /// are never split across batches, and one commit larger than a batch makes one larger batch.
+    /// change up to the position is buffered, so a commit's changes are never split across flushes, and one commit
+    /// larger than a batch makes one larger flush. A flush yields one batch per table: the last resumes after every
+    /// row yielded, and an earlier one may resume before its own rows, which a merge on the primary key absorbs.
     fn flush_if_full(&mut self) -> Result<()> {
         match self.buffered_rows >= self.options.batch_rows || self.buffered_bytes >= self.options.batch_bytes {
             true => self.flush_all(),
@@ -465,8 +498,9 @@ impl SpannerReader {
     }
 
     fn malformed(&self, change: &DataChange, message: String) -> Error {
-        Error::Record {
-            partition: format!("{} at {}", change.table_name, change.commit),
+        Error::Change {
+            table: change.table_name.clone(),
+            commit: change.commit.to_string(),
             message,
         }
     }
@@ -483,6 +517,32 @@ impl BatchStream for SpannerReader {
         let next = self.read_next_batch().await;
         if self.failure.record(&next) {
             self.streams = SelectAll::new();
+        }
+        match &next {
+            Ok(Some(batch)) => {
+                self.tally.count(batch);
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    table = %batch.table(),
+                    rows = batch.batch().num_rows(),
+                    position = %batch.position(),
+                    "Yielded a batch"
+                );
+            }
+            Ok(None) if !self.ended => {
+                self.ended = true;
+                tracing::info!(
+                    target: LOG_TARGET,
+                    change_stream = %self.options.change_stream,
+                    position = %self.position,
+                    batches = self.tally.batches(),
+                    rows = self.tally.rows(),
+                    bytes = self.tally.bytes(),
+                    elapsed_ms = self.tally.elapsed().as_millis(),
+                    "Read ended"
+                );
+            }
+            _ => {}
         }
         next
     }

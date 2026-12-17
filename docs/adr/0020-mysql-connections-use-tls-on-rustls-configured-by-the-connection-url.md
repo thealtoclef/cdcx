@@ -1,6 +1,7 @@
 # MySQL connections use TLS on rustls, configured by the connection URL
 
-A MySQL read opens a catalog connection and a binlog dump connection; a snapshot opens one per chunk. Managed
+A MySQL read opens a catalog connection and two binlog dump connections, one after the other; a snapshot opens one
+connection per chunk. Managed
 servers (Cloud SQL, RDS, Azure) serve TLS with a certificate their own CA signs, which no public root holds, and
 can require TLS (`require_secure_transport`).
 

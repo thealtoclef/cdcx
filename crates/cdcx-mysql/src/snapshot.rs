@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use cdcx_core::{
-    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, SnapshotChunk,
-    SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key, check_chunk_partition,
-    require_key_values, size_next_page,
+    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, ReadTally,
+    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key,
+    check_chunk_partition, require_key_values, size_next_page,
 };
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Value};
@@ -14,7 +14,7 @@ use crate::session::{
 };
 use crate::table::{Relation, TableBuffer};
 use crate::types::{Cell, Source};
-use crate::{Error, Result};
+use crate::{Error, LOG_TARGET, Result};
 
 /// A snapshot row's position: before every change.
 const SNAPSHOT_POSITION: u64 = 0;
@@ -34,13 +34,25 @@ pub struct SnapshotOptions {
 
 /// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its primary key. It steps
 /// through the key's index one chunk at a time, so each planning query reads at most `chunk_rows` index entries.
-/// The first chunk is open at its start and the last at its end, so rows with keys added after planning are still
+/// A partitioned table is split along its partitions, each chunk reading one. The first chunk of the table, or of
+/// each partition, is open at its start and the last at its end, so rows with keys added after planning are still
 /// read.
 pub async fn plan_snapshot(connection: &str, options: &SnapshotPlanOptions) -> Result<Vec<SnapshotChunk>> {
     let opts = parse_opts(connection)?;
     let mut conn = connect(&opts).await?;
     let planned = cdcx_core::plan_snapshot(&mut Planner { conn: &mut conn }, options).await;
     disconnect(conn).await;
+    // the bounds stay out of the log, since key values can be personal data
+    if let Ok(chunks) = &planned {
+        tracing::info!(
+            target: LOG_TARGET,
+            table = %options.table,
+            chunks = chunks.len(),
+            partitions = cdcx_core::count_partitions(chunks),
+            chunk_rows = options.chunk_rows,
+            "Planned a snapshot"
+        );
+    }
     planned
 }
 
@@ -327,10 +339,13 @@ pub struct MysqlSnapshot {
     page_rows: usize,
     limits: BatchSize,
     failure: Failure,
+    /// what the chunk yielded, for the summary logged when it ends
+    tally: ReadTally,
 }
 
 impl MysqlSnapshot {
-    /// Checks that the table still has the chunk's primary key, then reads nothing until the first batch.
+    /// Checks that the table still has the chunk's primary key and partition bound, then reads nothing until the
+    /// first batch.
     pub async fn start(connection: &str, options: SnapshotOptions) -> Result<Self> {
         let limits = BatchSize {
             rows: options.batch_rows,
@@ -354,6 +369,12 @@ impl MysqlSnapshot {
             disconnect(conn).await;
             return Err(err);
         }
+        tracing::info!(
+            target: LOG_TARGET,
+            table = %options.chunk.table,
+            partition = options.chunk.partition.as_ref().map(|partition| partition.name.as_str()),
+            "Snapshot chunk started"
+        );
         Ok(Self {
             conn: Some(conn),
             chunk: options.chunk,
@@ -364,6 +385,7 @@ impl MysqlSnapshot {
             page_rows: limits.rows,
             limits,
             failure: Failure::default(),
+            tally: ReadTally::start(),
         })
     }
 
@@ -378,13 +400,38 @@ impl MysqlSnapshot {
                 if exhausted {
                     self.close().await;
                 }
-                buffer.finish(()).map(Some)
+                let batch = buffer.finish(())?;
+                self.tally.count(&batch);
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    table = %self.chunk.table,
+                    rows = batch.batch().num_rows(),
+                    "Yielded a batch"
+                );
+                if exhausted {
+                    self.log_end();
+                }
+                Ok(Some(batch))
             }
             None => {
                 self.close().await;
+                self.log_end();
                 Ok(None)
             }
         }
+    }
+
+    fn log_end(&self) {
+        tracing::info!(
+            target: LOG_TARGET,
+            table = %self.chunk.table,
+            partition = self.chunk.partition.as_ref().map(|partition| partition.name.as_str()),
+            batches = self.tally.batches(),
+            rows = self.tally.rows(),
+            bytes = self.tally.bytes(),
+            elapsed_ms = self.tally.elapsed().as_millis(),
+            "Snapshot chunk ended"
+        );
     }
 
     /// Reads the next page: the batch, and whether the chunk has no rows after it.
@@ -459,7 +506,7 @@ impl MysqlSnapshot {
                         .map_err(|message| Error::Decode {
                             table: table.to_string(),
                             column: column.name.clone(),
-                            position: "snapshot".to_owned(),
+                            position: "a snapshot".to_owned(),
                             message,
                         })
                 })
@@ -486,6 +533,15 @@ impl MysqlSnapshot {
             },
             self.limits,
         );
+        if self.page_rows != limit {
+            tracing::debug!(
+                target: LOG_TARGET,
+                table = %self.chunk.table,
+                from = limit,
+                to = self.page_rows,
+                "Resized the snapshot page"
+            );
+        }
         let exhausted = !full && rows.len() < limit;
         Ok(Some((buffer, exhausted)))
     }

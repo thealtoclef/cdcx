@@ -25,9 +25,10 @@ or a child partitions record, or up to just before a data record's timestamp, as
 They are then yielded in order of commit timestamp, server transaction id, table and record sequence, so the
 changes of a key arrive in commit order and the same read yields the same batches. A batch's position is the last
 commit timestamp whose changes were all buffered, or the earliest a still buffered table resumes from, as for MySQL;
-at the end the position is `stop`. Batches are cut only between commit timestamps, so a batch's position never
-precedes a row it holds; a read from it loses nothing, and repeats only rows of batches yielded with it whose position
-had to stay before the rest, which a merge on the primary key absorbs. `_cdc_position` is the commit timestamp in nanoseconds.
+at the end the position is `stop`. Batches are cut only between commit timestamps, so a commit's changes are never
+split across flushes. A flush yields one batch per table: the last resumes after every row yielded, and an earlier one
+may resume before its own rows. A read from any batch's position loses nothing, and repeats only rows of batches
+yielded with it, which a merge on the primary key absorbs. `_cdc_position` is the commit timestamp in nanoseconds.
 
 A partition that sends nothing, not even a heartbeat (asked for every 5 seconds), for 60 seconds of the caller
 waiting fails the read naming it; a child whose parents never all end fails the read once no partition runs. A stop

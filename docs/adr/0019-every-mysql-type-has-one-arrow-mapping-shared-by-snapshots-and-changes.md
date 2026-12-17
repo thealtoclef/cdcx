@@ -61,5 +61,6 @@ is followed. Its rows' `_cdc_commit_ts` is the statement's start time, read in t
 
 ## Consequences
 
-- A snapshot row and a change of the same row have the same schema and values, tested for every type.
+- A snapshot row and a change of the same row have the same schema and values, tested for every type but
+  `vector`.
 - A page holds no lock beyond the metadata lock any read takes while it runs, and no transaction between pages.

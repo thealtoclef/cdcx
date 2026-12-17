@@ -14,12 +14,14 @@ use cdcx_core::{ChangeBatch, ChangeColumnsBuilder, Operation, TableRef};
 use crate::{Error, Result};
 use cdcx_core::Error as CoreError;
 
-/// A table's columns as the last pgoutput Relation message described them.
+/// A table's columns as the last pgoutput Relation message described them, or as a snapshot read them from the
+/// catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Relation {
     pub(crate) table: TableRef,
     columns: Vec<RelationColumn>,
-    /// positions of the primary key's columns when the table logs full old rows, whose updates carry no old key
+    /// positions of the primary key's columns when the table logs full old rows, whose updates carry no old key,
+    /// and for a snapshot, whose page ends at the last key read
     key: Vec<usize>,
 }
 
@@ -136,7 +138,7 @@ fn resolve_column(catalog: &TypeCatalog, table: &TableRef, column: &str, oid: u3
     })
 }
 
-/// Rows of one table, kept as pgoutput text until the batch is finished.
+/// Rows of one table, kept as Postgres text (pgoutput or `COPY`) until the batch is finished.
 pub(crate) struct TableBuffer {
     relation: Arc<Relation>,
     values: Vec<StringBuilder>,
@@ -231,8 +233,8 @@ impl TableBuffer {
         Ok(())
     }
 
-    /// Appends a row of `COPY ... TO STDOUT` text, which has no unchanged TOAST values.
-    /// Appends one COPY row and sets `key` to its primary key values, in key order.
+    /// Appends one row of `COPY ... TO STDOUT` text, which has no unchanged TOAST values, and sets `key` to its
+    /// primary key values, in key order.
     pub(crate) fn append_copy_row(
         &mut self,
         operation: Operation,

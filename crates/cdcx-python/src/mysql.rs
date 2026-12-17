@@ -5,12 +5,11 @@ use cdcx::mysql::{
 use cdcx::{MAX_BATCH_BYTES, SnapshotPlanOptions, TableRef};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
-use tokio::runtime::Runtime;
 
 use crate::glue::{
     ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, change_item, next_batch, table_refs,
 };
-use crate::{CdcxError, new_runtime, to_py_err};
+use crate::{AsyncRuntime, CdcxError, to_py_err};
 
 #[pyfunction]
 #[pyo3(signature = (*, connection, kind))]
@@ -18,10 +17,8 @@ pub(crate) fn mysql_current_position(py: Python<'_>, connection: &str, kind: &st
     let options = PositionOptions {
         kind: parse_kind(kind)?,
     };
-    let runtime = new_runtime()?;
-    let position = py
-        .detach(|| runtime.block_on(current_position(connection, options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let position = runtime.run(py, current_position(connection, options))?;
     Ok(position.to_string())
 }
 
@@ -46,10 +43,8 @@ pub(crate) fn mysql_read(
         batch_rows,
         batch_bytes,
     };
-    let runtime = new_runtime()?;
-    let reader = py
-        .detach(|| runtime.block_on(MysqlReader::start(connection, options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let reader = runtime.run(py, MysqlReader::start(connection, options))?;
     Ok(MysqlChanges {
         runtime,
         reader: Some(reader),
@@ -62,7 +57,7 @@ pub(crate) fn mysql_read(
 pub(crate) struct MysqlChanges {
     // declared before the runtime so the reader drops first, inside a live runtime
     reader: Option<MysqlReader>,
-    runtime: Runtime,
+    runtime: AsyncRuntime,
     position: Option<String>,
 }
 
@@ -87,7 +82,7 @@ impl MysqlChanges {
     }
 }
 
-/// A snapshot chunk as Python returns it: a dict of plain values the caller can store as JSON.
+/// Plans a table's snapshot as a list of chunks, each a dict of plain values the caller can store as JSON.
 #[pyfunction]
 #[pyo3(signature = (*, connection, table, chunk_rows=DEFAULT_CHUNK_ROWS))]
 pub(crate) fn mysql_plan_snapshot(
@@ -100,10 +95,8 @@ pub(crate) fn mysql_plan_snapshot(
         table: TableRef::new(table.0, table.1),
         chunk_rows,
     };
-    let runtime = new_runtime()?;
-    let chunks = py
-        .detach(|| runtime.block_on(plan_snapshot(connection, &options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let chunks = runtime.run(py, plan_snapshot(connection, &options))?;
     Ok(chunks.into_iter().map(Chunk::from).collect())
 }
 
@@ -121,10 +114,8 @@ pub(crate) fn mysql_snapshot(
         batch_rows,
         batch_bytes,
     };
-    let runtime = new_runtime()?;
-    let snapshot = py
-        .detach(|| runtime.block_on(MysqlSnapshot::start(connection, options)))
-        .map_err(to_py_err)?;
+    let runtime = AsyncRuntime::new()?;
+    let snapshot = runtime.run(py, MysqlSnapshot::start(connection, options))?;
     Ok(MysqlSnapshotRows {
         snapshot: Some(snapshot),
         runtime,
@@ -136,7 +127,7 @@ pub(crate) fn mysql_snapshot(
 pub(crate) struct MysqlSnapshotRows {
     // declared before the runtime so the snapshot drops first, inside a live runtime
     snapshot: Option<MysqlSnapshot>,
-    runtime: Runtime,
+    runtime: AsyncRuntime,
 }
 
 #[pymethods]

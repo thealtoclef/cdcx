@@ -2,10 +2,14 @@
 //!
 //! The binlog's default minimal row metadata gives each column's type but not its name, so a read names columns
 //! from the catalog and undoes, from it, the DDL written after a row: this module tells which tables a statement
-//! changes and how. A statement that starts as table DDL but does not parse is an error, never a skipped change.
+//! changes and how, and which `ALTER TABLE` operations move rows without binlog rows. A table DDL statement whose
+//! table cannot be told is an error; an `ALTER TABLE` whose operations do not parse is an unknown change of its
+//! table, never a skipped change.
 
 use cdcx_core::TableRef;
-use sqlparser::ast::{AlterTableOperation, ObjectName, ObjectType, RenameTableNameKind, Statement, Truncate};
+use sqlparser::ast::{
+    AlterTableOperation, AlterTablePartitionOperation, ObjectName, ObjectType, RenameTableNameKind, Statement, Truncate,
+};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -51,6 +55,13 @@ pub(crate) enum ColumnChange {
     RenameTable(TableRef),
     /// a change of something other than the columns' names, order or types: an index, a default, an option
     Other,
+    /// an operation that adds or removes rows without writing them to the binlog, such as `DROP PARTITION`, named
+    /// as the statement wrote it; it leaves the columns as they were. `EXCHANGE PARTITION` also swaps the rows of
+    /// the table it names, `exchanged`
+    RowsBypassed {
+        operation: String,
+        exchanged: Option<TableRef>,
+    },
     /// operations that do not parse: the table's columns before them cannot be told
     Unknown(String),
 }
@@ -90,6 +101,16 @@ fn leading_words(sql: &str) -> Vec<String> {
             _ => String::new(),
         })
         .collect()
+}
+
+/// Whether a statement the binlog logged is a row change written as SQL: a session with `binlog_format` set to
+/// `STATEMENT` or `MIXED` logs its changes so, and their rows are not in the binlog. The binlog logs no query that
+/// changes nothing, so a statement that starts with a common table expression is an `UPDATE` or a `DELETE`.
+pub(crate) fn is_statement_change(sql: &str) -> bool {
+    matches!(
+        leading_words(sql).first().map(String::as_str),
+        Some("INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "WITH")
+    )
 }
 
 fn is_other_table_ddl(first: &str, second: &str) -> bool {
@@ -138,9 +159,9 @@ fn alter_changes(sql: &str, schema: &str) -> Result<Vec<ColumnChange>, String> {
     for operation in &alter.operations {
         changes.extend(column_changes(operation, schema)?);
     }
-    // a partition operation after the others, without a comma, moves rows between partitions, not columns
-    if alter.partition_options.is_some() {
-        changes.push(ColumnChange::Other);
+    // a partition operation after the others, without a comma, changes partitions, not columns
+    if let Some(operation) = &alter.partition_options {
+        changes.push(partition_change(operation, schema)?);
     }
     Ok(changes)
 }
@@ -250,20 +271,41 @@ fn column_changes(operation: &AlterTableOperation, schema: &str) -> Result<Vec<C
         | Op::AutoIncrement { .. }
         | Op::ValidateConstraint { .. }
         | Op::Force
-        | Op::DiscardTablespace
-        | Op::ImportTablespace
         | Op::OrderBy { .. }
         | Op::Keys { .. }
         | Op::Validation { .. }
         | Op::TableOptions { .. }
-        | Op::Partition(_)
         | Op::AddPartitions { .. }
-        | Op::DropPartitions { .. }
         | Op::RenamePartitions { .. }
         | Op::SetOptionsParens { .. } => ColumnChange::Other,
+        Op::Partition(operation) => partition_change(operation, schema)?,
+        Op::DropPartitions { .. } => bypassed(operation),
+        // the table's rows leave with its tablespace, or arrive with an imported one, without a delete or insert
+        Op::DiscardTablespace | Op::ImportTablespace => bypassed(operation),
         other => return Err(format!("unexpected ALTER TABLE operation {other}")),
     };
     Ok(vec![change])
+}
+
+/// A partition operation's effect: those that drop, empty, swap or import a partition move rows in or out of the
+/// table with no row in the binlog; the others move rows between partitions, or none.
+fn partition_change(operation: &AlterTablePartitionOperation, schema: &str) -> Result<ColumnChange, String> {
+    use AlterTablePartitionOperation as Op;
+    Ok(match operation {
+        Op::Exchange { table, .. } => ColumnChange::RowsBypassed {
+            operation: operation.to_string(),
+            exchanged: Some(table_ref(table, schema)?),
+        },
+        Op::Drop(_) | Op::Truncate(_) | Op::DiscardTablespace(_) | Op::ImportTablespace(_) => bypassed(operation),
+        _ => ColumnChange::Other,
+    })
+}
+
+fn bypassed(operation: &impl std::fmt::Display) -> ColumnChange {
+    ColumnChange::RowsBypassed {
+        operation: operation.to_string(),
+        exchanged: None,
+    }
 }
 
 fn table_ref(name: &ObjectName, schema: &str) -> Result<TableRef, String> {
@@ -477,11 +519,8 @@ mod tests {
     fn reads_partition_maintenance_rebuilds_and_index_changes_as_no_column_change() {
         for sql in [
             "ALTER TABLE items ADD PARTITION (PARTITION p2027 VALUES LESS THAN (2028))",
-            "ALTER TABLE items DROP PARTITION p2020, p2021",
-            "ALTER TABLE items TRUNCATE PARTITION ALL",
             "ALTER TABLE items REORGANIZE PARTITION pmax INTO (PARTITION p1 VALUES LESS THAN (5), \
              PARTITION pmax VALUES LESS THAN MAXVALUE)",
-            "ALTER TABLE items EXCHANGE PARTITION p1 WITH TABLE other.items_archive WITHOUT VALIDATION",
             "ALTER TABLE items COALESCE PARTITION 2",
             "ALTER TABLE items REMOVE PARTITIONING",
             "ALTER TABLE items PARTITION BY RANGE (YEAR(made)) (PARTITION p0 VALUES LESS THAN (2020))",
@@ -491,7 +530,6 @@ mod tests {
             "ALTER TABLE items RENAME INDEX by_label TO by_title",
             "ALTER TABLE items ALTER INDEX by_label INVISIBLE",
             "ALTER TABLE items ALTER CHECK positive NOT ENFORCED",
-            "ALTER TABLE items DISCARD TABLESPACE",
             "ALTER TABLE items ORDER BY label",
             "ALTER TABLE items ENGINE=InnoDB PARTITION BY HASH(id)",
             "ALTER TABLE items ADD INDEX by_label (label), ALGORITHM=INPLACE REMOVE PARTITIONING",
@@ -503,6 +541,77 @@ mod tests {
                     if *table == t("items") && changes.iter().all(|change| *change == ColumnChange::Other)),
                 "{sql}: {ddl:?}"
             );
+        }
+    }
+
+    #[test]
+    fn reads_operations_that_move_rows_without_binlog_rows_as_bypassing_rows() {
+        for (sql, operation) in [
+            (
+                "ALTER TABLE items DROP PARTITION p2020, p2021",
+                "DROP PARTITION p2020, p2021",
+            ),
+            ("ALTER TABLE items TRUNCATE PARTITION ALL", "TRUNCATE PARTITION ALL"),
+            (
+                "ALTER TABLE items EXCHANGE PARTITION p1 WITH TABLE other.items_archive WITHOUT VALIDATION",
+                "EXCHANGE PARTITION p1 WITH TABLE other.items_archive WITHOUT VALIDATION",
+            ),
+            (
+                "ALTER TABLE items DISCARD PARTITION p1 TABLESPACE",
+                "DISCARD PARTITION p1 TABLESPACE",
+            ),
+            (
+                "ALTER TABLE items IMPORT PARTITION ALL TABLESPACE",
+                "IMPORT PARTITION ALL TABLESPACE",
+            ),
+            ("ALTER TABLE items DISCARD TABLESPACE", "DISCARD TABLESPACE"),
+            ("ALTER TABLE items IMPORT TABLESPACE", "IMPORT TABLESPACE"),
+            (
+                "ALTER TABLE items ALGORITHM=INPLACE DROP PARTITION p1",
+                "DROP PARTITION p1",
+            ),
+        ] {
+            let ddl = parse_ddl(sql, "app").unwrap();
+
+            assert!(
+                matches!(&ddl[..], [Ddl::Alter { table, changes }]
+                    if *table == t("items")
+                        && changes.iter().any(|change| matches!(change,
+                            ColumnChange::RowsBypassed { operation: then, .. } if then == operation))),
+                "{sql}: {ddl:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_the_table_a_partition_is_exchanged_with() {
+        let ddl = parse_ddl(
+            "ALTER TABLE items EXCHANGE PARTITION p1 WITH TABLE items_archive",
+            "app",
+        )
+        .unwrap();
+
+        assert!(
+            matches!(&ddl[..], [Ddl::Alter { changes, .. }]
+                if matches!(&changes[..], [ColumnChange::RowsBypassed { exchanged: Some(table), .. }]
+                    if *table == t("items_archive"))),
+            "{ddl:?}"
+        );
+    }
+
+    #[test]
+    fn tells_row_changes_written_as_statements() {
+        for sql in [
+            "INSERT INTO items VALUES (1)",
+            "/* a comment */ replace into items values (1)",
+            "UPDATE items SET size = 1",
+            "DELETE FROM items",
+            "WITH old AS (SELECT id FROM items) DELETE items FROM items JOIN old USING (id)",
+        ] {
+            assert!(is_statement_change(sql), "{sql}");
+        }
+        for sql in ["BEGIN", "ALTER TABLE items ADD COLUMN size int", "SAVEPOINT a"] {
+            assert!(!is_statement_change(sql), "{sql}");
         }
     }
 

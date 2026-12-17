@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use cdcx_core::{
-    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, SnapshotChunk,
+    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, ReadTally, SnapshotChunk,
     SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key,
 };
 use google_cloud_spanner::batch::Partition;
@@ -18,7 +18,7 @@ use crate::catalog::{KeyType, key_text, parse_key_type, read_columns, read_key};
 use crate::session::{connect, query_rows, quote_identifier, unexpected};
 use crate::table::{Relation, RelationColumn, TableBuffer};
 use crate::types::{Cell, SpannerType};
-use crate::{Error, Result, SpannerPosition};
+use crate::{Error, LOG_TARGET, Result, SpannerPosition};
 
 /// A snapshot row's position: before every change.
 const SNAPSHOT_POSITION: u64 = 0;
@@ -37,14 +37,23 @@ pub struct SnapshotOptions {
 }
 
 /// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its primary key. It steps
-/// through the key one chunk at a time, so each planning query reads at most `chunk_rows` keys. The first chunk is
+/// through the key one chunk at a time, so each planning query reads at most `chunk_rows + 1` keys. The first chunk is
 /// open at its start and the last at its end, so rows with keys added after planning are still read.
 pub async fn plan_snapshot(
     connection: &crate::Connection,
     options: &SnapshotPlanOptions,
 ) -> Result<Vec<SnapshotChunk>> {
     let client = connect(connection).await?;
-    cdcx_core::plan_snapshot(&mut Planner { client }, options).await
+    let chunks = cdcx_core::plan_snapshot(&mut Planner { client }, options).await?;
+    // the bounds stay out of the log, since key values can be personal data
+    tracing::info!(
+        target: LOG_TARGET,
+        table = %options.table,
+        chunks = chunks.len(),
+        chunk_rows = options.chunk_rows,
+        "Planned a snapshot"
+    );
+    Ok(chunks)
 }
 
 struct Planner {
@@ -283,6 +292,10 @@ pub struct SpannerSnapshot {
     read: Option<ChunkRead>,
     done: bool,
     failure: Failure,
+    /// what the chunk yielded, for the summary logged when it ends
+    tally: ReadTally,
+    /// whether the chunk logged its end, which it reaches once though later calls return `None` again
+    ended: bool,
 }
 
 /// A chunk being read: its partitions not yet executed, and the rows of the one being read.
@@ -306,6 +319,12 @@ impl SpannerSnapshot {
         limits.check()?;
         let client = connect(connection).await?;
         check_chunk_key(&options.chunk, &read_key(&client, &options.chunk.table).await?)?;
+        tracing::info!(
+            target: LOG_TARGET,
+            table = %options.chunk.table,
+            data_boost = options.data_boost,
+            "Snapshot chunk started"
+        );
         Ok(Self {
             client,
             chunk: options.chunk,
@@ -314,6 +333,8 @@ impl SpannerSnapshot {
             read: None,
             done: false,
             failure: Failure::default(),
+            tally: ReadTally::start(),
+            ended: false,
         })
     }
 
@@ -359,6 +380,12 @@ impl SpannerSnapshot {
             .ok_or_else(|| unexpected(&context, "the transaction has no read timestamp"))?;
         let read_at = i64::try_from(SpannerPosition::from(read_at).nanos())
             .map_err(|_| unexpected(&context, "a read timestamp past 2262"))?;
+        tracing::debug!(
+            target: LOG_TARGET,
+            table = %table,
+            partitions = partitions.len(),
+            "Partitioned the snapshot chunk's query"
+        );
         Ok(ChunkRead {
             columns,
             read_at,
@@ -441,7 +468,7 @@ impl SpannerSnapshot {
                     column.spanner_type.decode(value).map_err(|message| Error::Decode {
                         table: table.to_string(),
                         column: column.name.clone(),
-                        position: "snapshot".to_owned(),
+                        position: "a snapshot".to_owned(),
                         message,
                     })
                 })
@@ -510,6 +537,30 @@ impl BatchStream for SpannerSnapshot {
         let next = self.read_next_batch().await;
         if self.failure.record(&next) {
             self.read = None;
+        }
+        match &next {
+            Ok(Some(batch)) => {
+                self.tally.count(batch);
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    table = %self.chunk.table,
+                    rows = batch.batch().num_rows(),
+                    "Yielded a batch"
+                );
+            }
+            Ok(None) if !self.ended => {
+                self.ended = true;
+                tracing::info!(
+                    target: LOG_TARGET,
+                    table = %self.chunk.table,
+                    batches = self.tally.batches(),
+                    rows = self.tally.rows(),
+                    bytes = self.tally.bytes(),
+                    elapsed_ms = self.tally.elapsed().as_millis(),
+                    "Snapshot chunk ended"
+                );
+            }
+            _ => {}
         }
         next
     }

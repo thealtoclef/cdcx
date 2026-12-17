@@ -53,7 +53,7 @@ pub enum Error {
         message: String,
     },
 
-    #[error("Cannot read column {column} of table {table} at binlog position {position}: {message}")]
+    #[error("Cannot read column {column} of table {table} at {position}: {message}")]
     Decode {
         table: String,
         column: String,

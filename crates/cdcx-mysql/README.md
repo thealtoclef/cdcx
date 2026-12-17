@@ -17,7 +17,17 @@ whose certificate does not name its host, such as Cloud SQL reached by IP, needs
 A read streams the binlog twice: once from its start to the server's current end, reading only DDL statements,
 then from its start to its stop, decoding rows. Each pass is a replica's binlog dump; the server sends the binlog
 as it would to a replica, and the first pass decodes no row. A read from a start far behind the server's end
-sends that stretch twice. A snapshot page is one indexed range statement, with no transaction between pages.
+sends that stretch twice. A snapshot page is one indexed range statement, with short catalog queries for the key, the columns and the
+partition bound around it, and no transaction between pages.
+
+## Logging
+
+cdcx logs through `tracing` under the target `cdcx.mysql`; in Python the events arrive on the `logging` logger of that
+name, which has only a `NullHandler` until the application configures logging. An error that is returned (raised in
+Python) is not logged too. WARN is for what the caller must act on that did not fail the operation, as the cases below
+that say so mention; INFO marks each read and snapshot chunk starting and ending, with what it yielded, and other
+notable steps; DEBUG is per batch. No event holds a row value, a snapshot chunk's bounds, a connection string or a
+credential.
 
 ## Known limitations and failure cases
 
@@ -29,21 +39,21 @@ lost even so, or when the caller has to act.
 | Source event | What the binlog shows | What the caller does |
 |---|---|---|
 | A change made with `SET sql_log_bin = 0` | Nothing | Take a new snapshot of the table |
-| `ALTER TABLE ... DROP PARTITION`, `TRUNCATE PARTITION` or `EXCHANGE PARTITION` on a requested table | The statement, but no row: the partition's rows leave (or enter) the table without a delete or insert. cdcx yields nothing for it, as Debezium does: a partition's name tells a destination nothing about which of its rows the partition held | Take a new snapshot of the table after the statement |
-| A change made in a session with `binlog_format` set to `STATEMENT` or `MIXED` (a setting MySQL deprecates) | The SQL statement, but no row: its values before and after are not in the binlog. cdcx yields nothing for it, as Debezium does | Keep every session in `ROW` format; take a new snapshot of a table such a session changed |
 | A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the primary key ordered by `_cdc_position` |
 
 ### Detected or flagged, but data is lost or altered
 
 | Case | What cdcx does | What the caller does |
 |---|---|---|
+| `ALTER TABLE ... DROP PARTITION`, `TRUNCATE PARTITION`, `EXCHANGE PARTITION`, or a `DISCARD` or `IMPORT` of a partition's or the table's tablespace, on a requested table, or an `EXCHANGE PARTITION` with a requested table | The binlog holds the statement but no row: the rows leave (or enter) the table without a delete or insert. cdcx yields nothing for it, as Debezium does, since a partition's name tells a destination nothing about which rows it held, and logs a warning naming the table, the position and the operation | Take a new snapshot of the table after the statement |
+| A change, `LOAD DATA` included, made in a session with `binlog_format` set to `STATEMENT` or `MIXED` (a setting MySQL deprecates) | The binlog holds the SQL statement but no row, so its values are not there. cdcx yields nothing for it, as Debezium does, and logs one warning per read with the number of such statements and the first one's position; it cannot tell which table a statement changed, so the warning counts them on every table | Keep every session in `ROW` format; take a new snapshot of the tables such a session changed |
 | A column dropped or moved (`FIRST`, `AFTER`), an enum or set redefined, or a column redefined (`MODIFY`, `CHANGE`) as a type its earlier values do not read as (another kind of type, a narrower integer or one of other signedness, a decimal with fewer digits), with unread rows written before it | The read fails at the first such row, naming the DDL's position: the columns before it cannot be named | Take a new snapshot and read from the position it started at |
 | An XA transaction that changes a requested table | The read fails naming the table and position: the binlog writes its rows when it is prepared, and whether it commits is a later statement, maybe past the stop. XA transactions of other tables are read through | Change the table outside XA transactions |
 | An `ALTER TABLE` the server accepts but cdcx cannot parse (none of the forms its tests cover), with unread rows of its table written before it | The read fails at the first such row, naming the statement; other tables read on | Take a new snapshot of the table and read from the position it started at |
 | A text column converted from another character set (latin1 to utf8mb4), with unread rows written before the conversion | The read fails at the first such row, naming the column and the character set: its bytes can be valid UTF-8 for another text | Take a new snapshot of the table and read from after the conversion |
 | A DDL statement written while a read loads the catalog | The read fails before it reads a row | Retry the read |
 | An online schema change (gh-ost, pt-online-schema-change) | The read follows the copy table through the swap: its rows before the swap are the requested table's, so its backfill arrives as inserts of rows that already exist | Merge on the primary key |
-| `REORGANIZE PARTITION`, `COALESCE PARTITION`, `ADD PARTITION PARTITIONS n` on a `HASH` or `KEY` table, `PARTITION BY` or `REMOVE PARTITIONING` after a snapshot of the table was planned | The chunks of each partition whose rows could have moved fail, naming the partition and both bounds; a partition added above the last `RANGE` partition, or to a `LIST` table, fails no chunk, as it moves no rows | Take a new snapshot of the table |
+| `REORGANIZE PARTITION`, `COALESCE PARTITION`, `ADD PARTITION PARTITIONS n` on a `HASH` or `KEY` table, `PARTITION BY` or `REMOVE PARTITIONING` after a snapshot of the table was planned | The chunks of each partition whose rows could have moved fail, naming the partition, and both bounds when it still exists with another bound; a partition added above the last `RANGE` partition, or to a `LIST` table, fails no chunk, as it moves no rows | Take a new snapshot of the table |
 | A requested table dropped after the read's start, under its name, including one dropped and created again during a snapshot | The read fails before it reads a row, naming the drop's position, since the destination holds the dropped table's rows. A table renamed away and then dropped, as an online schema change does, is not the requested table | Take a new snapshot and read from the position it started at |
 | A requested table dropped and not created again | The read fails, since no table has the name | Remove the table from the requested tables |
 | A zero date or datetime (`0000-00-00`), which `sql_mode` allows only when relaxed | The read fails naming the column, since Arrow has no such date | Fix the value at the source |

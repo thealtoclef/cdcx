@@ -16,11 +16,14 @@ futures-util.workspace = true
 google-cloud-auth.workspace = true
 google-cloud-spanner.workspace = true
 google-cloud-wkt.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 google-cloud-lro = "1"
 google-cloud-spanner-admin-database-v1 = { version = "1", default-features = false }
 google-cloud-spanner-admin-instance-v1 = { version = "1", default-features = false }

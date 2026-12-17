@@ -3,9 +3,8 @@
 use cdcx::{BatchStream, ChangeBatch, SnapshotChunk, SnapshotPartition, TableRef};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
-use tokio::runtime::Runtime;
 
-use crate::{CdcxError, to_py_err};
+use crate::{AsyncRuntime, CdcxError};
 
 /// Rows per snapshot chunk unless the caller says otherwise: a chunk is a bounded read of the source, and a
 /// failed chunk is cheap to read again.
@@ -30,7 +29,7 @@ pub(crate) type ChangeItem<'py> = ((String, String), Bound<'py, PyAny>, String);
 /// it is dropped, so it releases its connection.
 pub(crate) fn next_batch<S>(
     py: Python<'_>,
-    runtime: &Runtime,
+    runtime: &AsyncRuntime,
     stream: &mut Option<S>,
     ended: impl FnOnce(&S),
 ) -> PyResult<Option<ChangeBatch<S::Position>>>
@@ -42,7 +41,7 @@ where
     let Some(read) = stream.as_mut() else {
         return Ok(None);
     };
-    let next = py.detach(|| runtime.block_on(read.next_batch())).map_err(to_py_err)?;
+    let next = runtime.run(py, read.next_batch())?;
     if next.is_none() {
         ended(read);
         *stream = None;

@@ -22,8 +22,9 @@ streaming and resuming the client already does.
 A connection names the database's resource name and one explicit kind of credentials: Application Default
 Credentials, a service account key in Google's JSON form, or the emulator's host. The client itself sends every
 connection to the emulator that `SPANNER_EMULATOR_HOST` names, so a connection fails while the variable is set,
-unless its credentials name that same emulator. Each query is a single-use read-only transaction,
-so no transaction outlives a query.
+unless its credentials name that same emulator. Each change stream, catalog and planning query is a single-use
+read-only transaction; a snapshot chunk's partitions share one batch read-only transaction that lives only while the
+chunk is read.
 
 ## Consequences
 

@@ -61,7 +61,7 @@ async fn reads_the_rows_of_a_table_in_batches() {
         .unwrap()
         .as_primitive::<UInt64Type>();
     assert!(positions.values().iter().all(|&p| p == 0));
-    // a snapshot row's commit time is the time its page was read at
+    // a snapshot row's commit time is the read timestamp of its chunk's transaction
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

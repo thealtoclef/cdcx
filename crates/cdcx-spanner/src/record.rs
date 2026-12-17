@@ -58,7 +58,7 @@ pub(crate) struct ChildPartition {
     pub(crate) parents: Vec<String>,
 }
 
-/// The records a `ChangeRecord` element holds; a stream in `MUTABLE_KEY_RANGE` mode adds others, which cdcx does not
+/// The records a `ChangeRecord` element holds; a stream in `MUTABLE_KEY_RANGE` mode adds others, which fail the
 /// read.
 const RECORD_FIELDS: [&str; 3] = ["data_change_record", "heartbeat_record", "child_partitions_record"];
 

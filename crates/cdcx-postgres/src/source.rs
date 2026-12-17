@@ -62,7 +62,10 @@ async fn prepare_source(client: &Client, options: &PrepareOptions) -> Result<Lsn
             let create = format!("SELECT lsn::text FROM pg_create_logical_replication_slot({slot}, 'pgoutput')");
             let created = simple_query(client, &create).await?;
             match created.first().map(Vec::as_slice) {
-                Some([Some(position)]) => position.clone(),
+                Some([Some(position)]) => {
+                    tracing::info!(target: crate::LOG_TARGET, slot = %options.slot, %position, "Created replication slot");
+                    position.clone()
+                }
                 _ => {
                     return Err(Error::Core(CoreError::UnexpectedResult {
                         query: create,
@@ -73,6 +76,12 @@ async fn prepare_source(client: &Client, options: &PrepareOptions) -> Result<Lsn
         }
         Some([plugin, confirmed]) => {
             check_slot_plugin(&options.slot, plugin.as_deref())?;
+            tracing::info!(
+                target: crate::LOG_TARGET,
+                slot = %options.slot,
+                confirmed = confirmed.as_deref().unwrap_or(""),
+                "Using existing replication slot"
+            );
             confirmed.clone().ok_or_else(|| {
                 Error::Core(CoreError::UnexpectedResult {
                     query: query.clone(),
@@ -101,5 +110,8 @@ pub async fn drop_slot(connection: &str, options: &DropSlotOptions) -> Result<()
     .await
     .map(|_| ());
     disconnect(client, task).await;
+    if dropped.is_ok() {
+        tracing::info!(target: crate::LOG_TARGET, slot = %options.slot, "Dropped replication slot");
+    }
     dropped
 }

@@ -1,10 +1,19 @@
 # cdcx-postgres
 
 The Postgres source of cdcx: bounded reads of pgoutput logical replication, and primary key range snapshots,
-as Arrow record batches. It supports Postgres 15 or later, the versions its tests run on (15 to 18); older servers are not supported.
+as Arrow record batches. It supports Postgres 15 or later; older servers are not supported. The tests run on 18 by default, and on 15 to 17
+through `CDCX_TEST_POSTGRES`.
 
 A snapshot of a partitioned table reads each leaf partition by its own name, so the user needs `SELECT` on every
 leaf, not only on the partitioned table; `ALTER DEFAULT PRIVILEGES` covers partitions created later.
+
+## Logging
+
+cdcx logs through `tracing` under the target `cdcx.postgres`; in Python the events arrive on the `logging` logger of
+that name, which has only a `NullHandler` until the application configures logging. An error that is returned (raised
+in Python) is not logged too. WARN is for what the caller must act on that did not fail the operation; INFO marks each
+read and snapshot chunk starting and ending, with what it yielded, and other notable steps; DEBUG is per batch. No
+event holds a row value, a snapshot chunk's bounds, a connection string or a credential.
 
 ## Known limitations and failure cases
 
@@ -36,10 +45,10 @@ of them yields a row.
 | An update that changes the primary key and leaves a TOAST value (a large value stored out of line) unchanged, under the default `REPLICA IDENTITY DEFAULT` | Postgres sends the value nowhere; the column is NULL and listed in `_cdc_unchanged`. No stored row exists under the new key to keep it from | Re-read the row from the source by key, or set `REPLICA IDENTITY FULL` on tables whose keys change |
 | An update that moves a row's primary key from a snapshot chunk not yet read into one already read | The row arrives only as that update; a TOAST value it left unchanged is in neither the snapshot nor the change, and is listed in `_cdc_unchanged` | As above |
 | A primary key column renamed, on a table with `REPLICA IDENTITY FULL`, while changes written before the rename are not yet read | The read fails naming the column, on every retry: the stream names the key by its old name, and the current catalog by its new one, so cdcx cannot tell which column is the key | Rename the column back, read past the rename's position, then rename it again; or take a new snapshot and start reading after the rename |
-| A partition detached, or attached again under another bound, after a snapshot of its table was planned | Its chunks fail, naming the partition and both bounds, so no chunk reads rows the plan did not cover | Take a new snapshot of the table |
+| A partition detached, or attached again under another bound, after a snapshot of its table was planned | Its chunks fail, naming the partition, and its planned and current bounds when it was attached again under another bound, so no chunk reads rows the plan did not cover | Take a new snapshot of the table |
 | A table dropped and created again under its name while a snapshot chunk is read | The chunk's next batch fails, so no row of the new table is read as the old one's; the batches already returned hold the old table's rows | Take a new snapshot of the table |
 | `DROP TABLE` of a requested table | The next read fails, since no table has the name. Changes written before the drop and not yet read cannot be read | Remove the table from the requested tables |
-| A requested table dropped and created again under the same name | The read fails naming both tables, since their changes cannot be told apart by name | Take a new snapshot of the new table and read it from then on |
+| A requested table dropped and created again under the same name | The read fails naming the table and the OID of the relation announced under its name, since their changes cannot be told apart by name | Take a new snapshot of the new table and read it from then on |
 | A table removed from the publication during a read | Its later changes stop arriving; the next read fails, since the table is not published | Add the table back and take a new snapshot |
 | A date or timestamp `infinity` or `-infinity` | Becomes `9999-12-31 23:59:59.999999` or `0001-01-01 00:00:00`, since Arrow has no infinity; a stored `9999-12-31 23:59:59.999999` cannot be told apart from `infinity` | Treat the bounds as infinity if the source uses it |
 | An interval `infinity` or `-infinity` (Postgres 17 and later) | Becomes every field of the interval at its largest or its smallest, as Postgres stores it; no finite interval has those fields | Treat that value as infinity |

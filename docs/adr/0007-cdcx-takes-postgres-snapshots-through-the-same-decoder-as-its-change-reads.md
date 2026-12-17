@@ -54,14 +54,15 @@ dropped and created again under the name holds other rows. It checks the table's
 types the chunk was planned on, and fails if not: bounds cast to another type would sort differently, and chunks would overlap or leave gaps. It reads the
 table's columns, and their types again when they changed since the last page, so a column added mid-chunk is in
 the next batch. It runs `COPY (SELECT columns FROM t WHERE (key) > (last key read) AND (key) < (end) ORDER BY
-key LIMIT batch_rows) TO STDOUT` in text format (`>= (start)` for the first page): the same type output functions
+key LIMIT page_rows) TO STDOUT` in text format (`>= (start)` for the first page): the same type output functions
 pgoutput uses, and an index range scan that stops after the page. After the `COPY`, under the lock it holds until
 the page commits, it reads the table's OID, primary key and columns again, and fails the page if a DDL committed
 between the first read of the definition and the `COPY`, as its rows may not match the columns they were decoded
 with. It reads the whole page and commits before it
 returns the batch, so nothing is held while the caller works: no transaction, no snapshot, no lock. A page whose
 values reach `batch_bytes` ends the batch there; the rows after it are read again by the next page, which asks for
-only as many rows as fitted, and doubles back up to `batch_rows` while pages fit. A port of supabase/etl's COPY
+as many rows of the page's average width as fit in `batch_bytes`, up to `batch_rows`; the first page asks for
+`batch_rows`. A port of supabase/etl's COPY
 text row parser (Apache-2.0) splits each row. The values go through the same table buffer and type conversion as
 change rows, so a column has one Arrow type and one value format in both, with the same 1 GiB bound on a batch.
 Binary `COPY` would need a second decoder per type, which is the divergence this design removes.
