@@ -255,7 +255,7 @@ impl TableBuffer {
                     &TupleData::Null
                 }
                 TupleData::UnchangedToast => match change.old_tuple.and_then(|old| old.get(index)) {
-                    Some(old @ TupleData::Text(_)) if false => old,
+                    Some(old @ TupleData::Text(_)) => old,
                     _ => {
                         self.changes.mark_unavailable(&column.name);
                         &TupleData::Null
