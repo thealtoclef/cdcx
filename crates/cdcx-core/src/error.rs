@@ -2,8 +2,8 @@ use arrow_schema::ArrowError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Errors every source can raise: invalid options, a read that failed earlier, a table whose key or name changed,
-/// and Arrow conversion.
+/// Errors every source can raise: invalid options, a read that failed earlier, a table, key or partition that
+/// changed since planning or since the read began, an unexpected answer from the source, and Arrow conversion.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Row count mismatch in {context}: expected {expected} rows, got {actual}")]
@@ -34,7 +34,7 @@ pub enum Error {
     #[error("Snapshot chunk read failed earlier and cannot continue; read the chunk again")]
     SnapshotFailed,
 
-    #[error("Read range is reversed: start {start} is after stop {stop}")]
+    #[error("Read range is invalid: start {start} is after stop {stop}, or cannot be compared to it")]
     InvalidRange { start: String, stop: String },
 
     #[error("Batch size must be at least one row, got {batch_rows}")]

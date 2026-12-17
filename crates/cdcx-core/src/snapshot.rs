@@ -6,8 +6,8 @@
 //! reads chunks in any order, on any number of connections, keeps which are done, and merges rows on the primary
 //! key, where a change read after the snapshot wins.
 //!
-//! A source implements [`SnapshotSource`]: how to read a table's primary key and the key a chunk's worth of rows
-//! further on. It reads a chunk itself, after [`check_chunk_key`].
+//! A source implements [`SnapshotSource`]: how to read a table's primary key, its partitions, and the key a chunk's
+//! worth of rows further on. It reads a chunk itself, after [`check_chunk_key`].
 
 use std::future::Future;
 
@@ -25,7 +25,8 @@ pub struct SnapshotChunk {
     pub partition: Option<SnapshotPartition>,
     /// the primary key's columns, in key order, as they were when the chunk was planned
     pub key: Vec<String>,
-    /// the SQL types of the key's columns, as the source names them; bounds are cast to them
+    /// the key columns' types as the source describes them (Spanner adds ` NOT NULL` and ` DESC`); bounds are read
+    /// as values of them
     pub key_types: Vec<String>,
     /// first key read, each value in the source's text form or `None` for NULL, which only a Spanner key column
     /// can hold; `None` reads from the lowest key
@@ -57,7 +58,7 @@ pub struct SnapshotPlanOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyColumn {
     pub name: String,
-    /// the SQL type a key value in text form is cast to, as the source names it
+    /// the column's type as the source describes it; a key value in text form is read as a value of it
     pub sql_type: String,
 }
 
@@ -139,6 +140,15 @@ pub async fn plan_snapshot<S: SnapshotSource>(
         }
     }
     Ok(chunks)
+}
+
+/// How many partitions a plan's chunks read; none for a table that is not partitioned.
+pub fn count_partitions(chunks: &[SnapshotChunk]) -> usize {
+    chunks
+        .iter()
+        .filter_map(|chunk| chunk.partition.as_ref().map(|partition| &partition.name))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 /// A bound's values in text form, for a source whose primary key columns are never NULL: a NULL in a bound the

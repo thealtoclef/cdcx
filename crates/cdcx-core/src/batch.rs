@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::time::{Duration, Instant};
 
 use crate::{ChangeBatch, Error, Result};
 
@@ -107,5 +108,51 @@ mod tests {
         assert!(failure.record(&Err::<(), ()>(())));
         assert!(!failure.record(&Ok::<(), ()>(())));
         assert_eq!(failure.check(|| "failed"), Err("failed"));
+    }
+}
+
+/// What a read or a snapshot chunk yielded, counted as its batches are taken, for the summary its engine logs when
+/// it ends.
+#[derive(Debug)]
+pub struct ReadTally {
+    started: Instant,
+    batches: u64,
+    rows: u64,
+    bytes: u64,
+}
+
+impl ReadTally {
+    /// A tally whose clock starts now.
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            batches: 0,
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Counts a batch the read yields.
+    pub fn count<P>(&mut self, batch: &ChangeBatch<P>) {
+        self.batches += 1;
+        self.rows += batch.batch().num_rows() as u64;
+        self.bytes += batch.batch().get_array_memory_size() as u64;
+    }
+
+    pub fn batches(&self) -> u64 {
+        self.batches
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// The Arrow memory the yielded batches held.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
     }
 }

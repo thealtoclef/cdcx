@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use crate::{Error, Result, TableRef};
 
-/// The tables a change stream announced, by the engine's table id (a Postgres relation OID, a MySQL binlog table
-/// id). A read resolves the requested tables to their ids when it starts and matches announcements by id, never
+/// The tables a change stream announced, by the engine's table id (a Postgres relation OID). A read resolves the requested tables to their ids when it starts and matches announcements by id, never
 /// by name: a stream replays changes under the name a table had when they were made, so a table renamed since
 /// still announces its old name, and a table dropped and recreated under the same name is another table.
 #[derive(Debug)]

@@ -6,7 +6,9 @@
 //! `arrow.opaque` with the source's name for its type. A consumer that does not know an extension type reads its
 //! storage type.
 //!
-//! The decoders here read the text forms engines share: hexadecimal uuids. A source decodes its own text forms itself and hands the shared ones here.
+//! The decoders here read the text forms engines share: ISO 8601 dates and times, decimals and booleans
+//! ([`cast_text`]), hexadecimal bytes ([`decode_hex`]) and uuids ([`decode_uuids`]). A source decodes its own text
+//! forms itself and hands the shared ones here.
 
 use std::sync::Arc;
 
