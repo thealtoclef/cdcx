@@ -22,8 +22,14 @@ neither of which holds the other), is an invalid range, and equal positions read
 
 Before streaming, a read checks the server and fails naming the setting: `log_bin` on, `binlog_format=ROW`,
 `binlog_row_image=FULL` and `binlog_row_value_options` empty (each MySQL's default), and `gtid_mode=ON` for a GTID
-read. It fails when the stop is past the server's end of the binlog, and when the start was purged (its file is
-no longer listed, or `gtid_purged` holds a transaction it does not).
+read. It fails when a start GTID set holds a transaction the server never executed (one `gtid_executed` lacks),
+naming them: the position comes from another history, such as a primary before a failover to a replica that lagged
+behind it, and MySQL's dump checks only the server's own transactions, so it would stream past the others. A GTID
+range's order is checked after that, so such a start fails naming what it holds, not as out of order with a stop
+read from the server; a file range's order is checked before connecting. It fails when the start was purged (its
+file is no longer listed, or `gtid_purged` holds a transaction it does not), and when the stop is past the server's
+end of the binlog. A start set with gaps is valid: the read streams the transactions it lacks, and names their
+columns by the DDL it holds after them too.
 
 The dump is non-blocking: the server ends it at the end of the binlog, so a read never waits for new events. Each
 transaction starts with a GTID event (an anonymous one without GTIDs); the read ends at the first transaction
@@ -32,6 +38,7 @@ number above the 32-bit offset (a binlog file is at most 1 GiB), so rows order w
 
 ## Consequences
 
-- A caller on a server with GTIDs can resume after a failover; one without reads by file position.
+- A caller on a server with GTIDs can resume after a failover to a replica that holds every transaction it read;
+  one without reads by file position.
 - A file position is only valid on the server that wrote it; the caller chooses the kind once per source.
 - A `server_id` is required on every read: it must be unique among the server's replicas and concurrent reads.

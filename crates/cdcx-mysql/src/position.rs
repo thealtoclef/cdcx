@@ -110,16 +110,50 @@ impl GtidSet {
         merge(intervals);
     }
 
+    /// The transactions of this set that `other` does not hold.
+    pub(crate) fn difference(&self, other: &Self) -> Self {
+        let mut sources = BTreeMap::new();
+        for (source, intervals) in &self.sources {
+            let theirs = other.sources.get(source).map_or(&[][..], Vec::as_slice);
+            let mut left = Vec::new();
+            // both lists are sorted and merged, so one pass over each: `next` is the first of theirs that can still
+            // overlap an interval of this set
+            let mut next = 0;
+            for &(start, end) in intervals {
+                // the first number of the interval not yet passed
+                let mut from = start;
+                let mut covered = false;
+                while let Some(&(their_start, their_end)) = theirs.get(next) {
+                    if their_end < from {
+                        next += 1;
+                        continue;
+                    }
+                    if end < their_start {
+                        break;
+                    }
+                    if from < their_start {
+                        left.push((from, their_start - 1));
+                    }
+                    if end <= their_end {
+                        covered = true;
+                        break;
+                    }
+                    from = their_end + 1;
+                    next += 1;
+                }
+                if !covered {
+                    left.push((from, end));
+                }
+            }
+            if !left.is_empty() {
+                sources.insert(source.clone(), left);
+            }
+        }
+        Self { sources }
+    }
+
     fn is_subset(&self, other: &Self) -> bool {
-        self.sources.iter().all(|(source, intervals)| {
-            intervals.iter().all(|&(start, end)| {
-                other.sources.get(source).is_some_and(|theirs| {
-                    theirs
-                        .iter()
-                        .any(|&(their_start, their_end)| their_start <= start && end <= their_end)
-                })
-            })
-        })
+        self.difference(other).is_empty()
     }
 
     /// The set as the binlog dump request takes it: one entry per uuid and tag, with end-exclusive intervals.
@@ -365,6 +399,22 @@ mod tests {
         assert!(!set.contains(&(UUID.to_owned(), "audit".to_owned()), 3));
         assert_eq!(set.to_string(), format!("{UUID}:1-3:audit:1-2"));
         assert_eq!(set.to_sids().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn subtracts_the_transactions_of_another_set() {
+        let set: GtidSet = format!("{UUID}:1-10:20-30,{OTHER}:1-5,{UUID}:tag:1-3").parse().unwrap();
+        let other: GtidSet = format!("{UUID}:3-4:10-25,{OTHER}:1-5").parse().unwrap();
+
+        assert_eq!(
+            set.difference(&other).to_string(),
+            format!("{UUID}:1-2:5-9:26-30:tag:1-3")
+        );
+        let spanning: GtidSet = format!("{UUID}:2-6").parse().unwrap();
+        let split: GtidSet = format!("{UUID}:1-3:5-7:9").parse().unwrap();
+        assert_eq!(split.difference(&spanning).to_string(), format!("{UUID}:1:7:9"));
+        assert!(other.difference(&other).is_empty());
+        assert_eq!(GtidSet::default().difference(&set), GtidSet::default());
     }
 
     #[test]

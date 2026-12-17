@@ -16,9 +16,10 @@ whose certificate does not name its host, such as Cloud SQL reached by IP, needs
 
 A read streams the binlog twice: once from its start to the server's current end, reading only DDL statements,
 then from its start to its stop, decoding rows. Each pass is a replica's binlog dump; the server sends the binlog
-as it would to a replica, and the first pass decodes no row. A read from a start far behind the server's end
-sends that stretch twice. A snapshot page is one indexed range statement, with short catalog queries for the key, the columns and the
-partition bound around it, and no transaction between pages.
+as it would to a replica, and the first pass decodes no row. A read from a start far behind the server's end sends
+that stretch twice. A GTID start with a gap also reads again, by file position, each stretch the dump skipped
+after the gap, for its DDL. A snapshot page is one indexed range statement, with short catalog queries for the
+key, the columns and the partition bound around it, and no transaction between pages.
 
 ## Logging
 
@@ -39,6 +40,7 @@ lost even so, or when the caller has to act.
 | Source event | What the binlog shows | What the caller does |
 |---|---|---|
 | A change made with `SET sql_log_bin = 0` | Nothing | Take a new snapshot of the table |
+| A file position read on one server and passed to another, as after a failover | The other server's file of that name, if it has one, holds its own events, and a read from an event boundary in it succeeds | Read by GTID set on servers with GTIDs; take a new snapshot after a failover otherwise |
 | A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the primary key ordered by `_cdc_position` |
 
 ### Detected or flagged, but data is lost or altered
@@ -51,6 +53,7 @@ lost even so, or when the caller has to act.
 | An XA transaction that changes a requested table | The read fails naming the table and position: the binlog writes its rows when it is prepared, and whether it commits is a later statement, maybe past the stop. XA transactions of other tables are read through | Change the table outside XA transactions |
 | An `ALTER TABLE` the server accepts but cdcx cannot parse (none of the forms its tests cover), with unread rows of its table written before it | The read fails at the first such row, naming the statement; other tables read on | Take a new snapshot of the table and read from the position it started at |
 | A text column converted from another character set (latin1 to utf8mb4), with unread rows written before the conversion | The read fails at the first such row, naming the column and the character set: its bytes can be valid UTF-8 for another text | Take a new snapshot of the table and read from after the conversion |
+| A start GTID set holding transactions the server never executed, as after a failover to a replica that lagged behind the primary | The read fails naming the missing transactions: their changes exist only on the former primary | Take a new snapshot, or remove those transactions from the stored position to accept that their changes are lost |
 | A DDL statement written while a read loads the catalog | The read fails before it reads a row | Retry the read |
 | An online schema change (gh-ost, pt-online-schema-change) | The read follows the copy table through the swap: its rows before the swap are the requested table's, so its backfill arrives as inserts of rows that already exist | Merge on the primary key |
 | `REORGANIZE PARTITION`, `COALESCE PARTITION`, `ADD PARTITION PARTITIONS n` on a `HASH` or `KEY` table, `PARTITION BY` or `REMOVE PARTITIONING` after a snapshot of the table was planned | The chunks of each partition whose rows could have moved fail, naming the partition, and both bounds when it still exists with another bound; a partition added above the last `RANGE` partition, or to a `LIST` table, fails no chunk, as it moves no rows | Take a new snapshot of the table |

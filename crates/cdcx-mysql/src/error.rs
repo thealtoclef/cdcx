@@ -43,6 +43,13 @@ pub enum Error {
     )]
     StartPurged { start: String, available: String },
 
+    #[error(
+        "Start position {start} names transactions the server never executed, {missing}: the position comes from \
+         another history, such as a primary before a failover to a replica that lagged behind it; take a new \
+         snapshot, or remove those transactions from the position to accept that their changes are lost"
+    )]
+    StartNotExecuted { start: String, missing: String },
+
     #[error("Table {table} does not exist")]
     TableNotFound { table: String },
 

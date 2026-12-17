@@ -62,4 +62,8 @@ columns changed starts a new batch.
   columns, online schema changes) is read through.
 - A read streams the binlog twice: once from the start to the server's end for DDL, once from the start to the
   stop for rows. The first pass decodes no row; its cost is the server sending the binlog, as a replica's would.
+  A GTID start with a gap holds transactions written after ones it lacks; the dump skips them, and with them
+  their DDL, which the rows of the gap need undone. The first pass therefore also reads each region the dump
+  skipped after the first transaction it sent, by file position, the dump marking where it resumed with a
+  heartbeat. A start without a gap skips nothing after it, and costs nothing more.
 - A dropped or moved column with unread rows before it needs a new snapshot.

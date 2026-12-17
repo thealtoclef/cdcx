@@ -112,8 +112,8 @@ struct Transaction {
 }
 
 impl MysqlReader {
-    /// Checks the server and the requested tables, reads their columns from the catalog, streams the binlog once for
-    /// the DDL to undo, then streams it from `options.start` for rows.
+    /// Checks the server, the positions and the requested tables, reads the tables' columns from the catalog, streams
+    /// the binlog once for the DDL to undo, then streams it from `options.start` for rows.
     pub async fn start(connection: &str, options: ReadOptions) -> Result<Self> {
         if options.start.kind() != options.stop.kind() {
             return Err(Error::PositionKinds {
@@ -121,15 +121,10 @@ impl MysqlReader {
                 stop: options.stop.to_string(),
             });
         }
-        if options
-            .start
-            .partial_cmp(&options.stop)
-            .is_none_or(|order| order.is_gt())
-        {
-            return Err(Error::Core(CoreError::InvalidRange {
-                start: options.start.to_string(),
-                stop: options.stop.to_string(),
-            }));
+        // a GTID range is checked on the server, after the start: a start from another history fails naming what it
+        // holds that the server never had, not as out of order with a stop read from the server
+        if options.start.kind() == PositionKind::File {
+            check_range(&options)?;
         }
         BatchSize {
             rows: options.batch_rows,
@@ -171,7 +166,7 @@ impl MysqlReader {
             });
         }
 
-        let (stream, file) = open_stream(&opts, &options).await?;
+        let (stream, file) = open_stream(&opts, options.server_id, &options.start).await?;
         tracing::info!(
             target: LOG_TARGET,
             start = %options.start,
@@ -771,7 +766,19 @@ struct Catalog {
 async fn check_source(conn: &mut mysql_async::Conn, options: &ReadOptions) -> Result<Catalog> {
     let kind = options.start.kind();
     check_server(conn, kind).await?;
-    let (before, _) = read_status(conn).await?;
+    let (before, executed) = read_status(conn).await?;
+    if let MysqlPosition::Gtid(start) = &options.start {
+        // MySQL's dump checks only the transactions of the server itself, and streams past the others
+        let missing = start.difference(&executed);
+        if !missing.is_empty() {
+            return Err(Error::StartNotExecuted {
+                start: options.start.to_string(),
+                missing: missing.to_string(),
+            });
+        }
+        check_range(options)?;
+    }
+    check_start_available(conn, &options.start).await?;
     let relations = read_relations(conn, &options.tables).await?;
     let (after, set) = read_status(conn).await?;
     let current = match kind {
@@ -785,7 +792,6 @@ async fn check_source(conn: &mut mysql_async::Conn, options: &ReadOptions) -> Re
             current: current.to_string(),
         });
     }
-    check_start_available(conn, &options.start).await?;
     Ok(Catalog {
         relations,
         before_key: before.as_u64()?,
@@ -793,11 +799,26 @@ async fn check_source(conn: &mut mysql_async::Conn, options: &ReadOptions) -> Re
     })
 }
 
-/// Streams the binlog from the read's start, without blocking at its end.
-async fn open_stream(opts: &mysql_async::Opts, options: &ReadOptions) -> Result<(BinlogStream, String)> {
+/// Fails unless the start is at or before the stop.
+fn check_range(options: &ReadOptions) -> Result<()> {
+    match options.start.partial_cmp(&options.stop) {
+        Some(order) if order.is_le() => Ok(()),
+        _ => Err(Error::Core(CoreError::InvalidRange {
+            start: options.start.to_string(),
+            stop: options.stop.to_string(),
+        })),
+    }
+}
+
+/// Streams the binlog from `start`, without blocking at its end.
+async fn open_stream(
+    opts: &mysql_async::Opts,
+    server_id: u32,
+    start: &MysqlPosition,
+) -> Result<(BinlogStream, String)> {
     let conn = connect(opts).await?;
-    let request = BinlogStreamRequest::new(options.server_id).with_non_blocking();
-    let (request, file) = match &options.start {
+    let request = BinlogStreamRequest::new(server_id).with_non_blocking();
+    let (request, file) = match start {
         MysqlPosition::File(start) => (
             request.with_filename(start.file.as_bytes()).with_pos(start.offset),
             start.file.clone(),
@@ -811,19 +832,57 @@ async fn open_stream(opts: &mysql_async::Opts, options: &ReadOptions) -> Result<
     Ok((stream, file))
 }
 
-/// The table DDL from the read's start to `end`, each with its position as a number and in the binlog. The read
-/// names a row's columns by undoing, from the catalog, the DDL after it, so it needs every DDL before it decodes
-/// the first row: the binlog is streamed once for them, reading no row.
-async fn scan_ddl(
-    opts: &mysql_async::Opts,
-    options: &ReadOptions,
-    end: &BinlogFile,
-) -> Result<Vec<(u64, BinlogFile, Ddl)>> {
-    let (mut stream, mut file) = open_stream(opts, options).await?;
+/// Where a binlog file's first event begins, after its 4-byte magic number.
+const FILE_START: u64 = 4;
+
+/// A table DDL statement, with its position as a number and in the binlog.
+type PositionedDdl = (u64, BinlogFile, Ddl);
+
+/// The table DDL from the read's start to `end`. The read names a row's columns by undoing, from the catalog, the
+/// DDL after it, so it needs every DDL before it decodes the first row: the binlog is streamed once for them,
+/// reading no row.
+///
+/// A GTID start may hold transactions written after ones it lacks, as a start with a gap does. The dump skips
+/// them, and with them any DDL they hold that rows the read yields precede, so each region the dump skipped after
+/// the first transaction it sent is read again by file position, for its DDL only.
+async fn scan_ddl(opts: &mysql_async::Opts, options: &ReadOptions, end: &BinlogFile) -> Result<Vec<PositionedDdl>> {
     let end_key = end.as_u64()?;
-    let mut ddl = Vec::new();
+    let scan = scan_stream(opts, options.server_id, &options.start, end_key).await?;
+    let mut ddl = scan.ddl;
+    for (from, to) in scan.skipped {
+        let to_key = to.as_u64()?.min(end_key);
+        if from.as_u64()? < to_key {
+            ddl.extend(
+                scan_stream(opts, options.server_id, &MysqlPosition::File(from), to_key)
+                    .await?
+                    .ddl,
+            );
+        }
+    }
+    ddl.sort_by_key(|(at, ..)| *at);
+    Ok(ddl)
+}
+
+/// What one pass over the binlog for DDL found.
+struct DdlScan {
+    ddl: Vec<PositionedDdl>,
+    /// the regions of the binlog a GTID dump skipped after the first transaction it sent, from the end of the last
+    /// event it sent to where it resumed, within one file
+    skipped: Vec<(BinlogFile, BinlogFile)>,
+}
+
+/// Streams the binlog from `start` up to `end_key` for its table DDL, and the regions a GTID dump skipped.
+async fn scan_stream(opts: &mysql_async::Opts, server_id: u32, start: &MysqlPosition, end_key: u64) -> Result<DdlScan> {
+    let (mut stream, mut file) = open_stream(opts, server_id, start).await?;
+    let mut scan = DdlScan {
+        ddl: Vec::new(),
+        skipped: Vec::new(),
+    };
     // where the scan reached, to name in an error: the end of the last event it read
-    let mut reached = options.start.to_string();
+    let mut reached = start.to_string();
+    // the end of the last event sent in the current file, once the dump sent a transaction: a dump by GTID set
+    // sends a heartbeat where it resumes after skipping transactions the set holds
+    let mut sent_end: Option<u64> = None;
     let scanned = async {
         while let Some(event) = tokio::time::timeout(INACTIVITY_TIMEOUT, stream.next())
             .await
@@ -837,44 +896,70 @@ async fn scan_ddl(
                 source,
             })?;
             let header = event.header();
+            let log_pos = u64::from(header.log_pos());
             let begin = BinlogFile {
                 file: file.clone(),
-                offset: u64::from(header.log_pos()).saturating_sub(u64::from(header.event_size())),
+                offset: log_pos.saturating_sub(u64::from(header.event_size())),
             };
-            if header.log_pos() != 0 {
-                reached = format!("{file}:{}", header.log_pos());
+            // the rotate and format description that open a stream or a file carry no position
+            if log_pos == 0 {
+                if let Ok(Some(EventData::RotateEvent(rotate))) = event.read_data() {
+                    file = rotate.name().into_owned();
+                    sent_end = sent_end.map(|_| FILE_START);
+                }
+                continue;
             }
-            match event.read_data() {
-                Ok(Some(EventData::RotateEvent(rotate))) => file = rotate.name().into_owned(),
-                Ok(Some(EventData::QueryEvent(query))) => {
-                    let at = begin.as_u64()?;
-                    if at >= end_key {
-                        break;
-                    }
+            reached = format!("{file}:{log_pos}");
+            let data = event.read_data().map_err(|source| Error::Protocol {
+                position: begin.to_string(),
+                message: source.to_string(),
+            })?;
+            // a heartbeat names where the dump resumes; another event begins where it resumes
+            let resumed = match data {
+                Some(EventData::HeartbeatEvent) => log_pos,
+                _ => begin.offset,
+            };
+            if let Some(end) = sent_end
+                && end < resumed
+            {
+                let at = |offset| BinlogFile {
+                    file: file.clone(),
+                    offset,
+                };
+                scan.skipped.push((at(end), at(resumed)));
+            }
+            if matches!(data, Some(EventData::HeartbeatEvent)) {
+                sent_end = sent_end.map(|end| end.max(log_pos));
+                continue;
+            }
+            if begin.as_u64()? >= end_key {
+                break;
+            }
+            match data {
+                Some(EventData::RotateEvent(rotate)) => {
+                    file = rotate.name().into_owned();
+                    sent_end = sent_end.map(|_| FILE_START);
+                    continue;
+                }
+                Some(EventData::GtidEvent(_) | EventData::AnonymousGtidEvent(_)) if sent_end.is_none() => {
+                    sent_end = Some(log_pos);
+                }
+                Some(EventData::QueryEvent(query)) => {
                     let statements = parse_ddl(&query.query(), &query.schema()).map_err(|message| Error::Ddl {
                         position: begin.to_string(),
                         message,
                     })?;
-                    ddl.extend(
+                    let at = begin.as_u64()?;
+                    scan.ddl.extend(
                         statements
                             .into_iter()
                             .filter(|statement| !matches!(statement, Ddl::Truncate(_)))
                             .map(|statement| (at, begin.clone(), statement)),
                     );
                 }
-                Ok(_) => {
-                    // the rotate that opens the stream carries no position; any later event past the end ends the scan
-                    if header.log_pos() != 0 && begin.as_u64()? >= end_key {
-                        break;
-                    }
-                }
-                Err(source) => {
-                    return Err(Error::Protocol {
-                        position: begin.to_string(),
-                        message: source.to_string(),
-                    });
-                }
+                _ => {}
             }
+            sent_end = sent_end.map(|_| log_pos);
         }
         Ok(())
     }
@@ -883,7 +968,7 @@ async fn scan_ddl(
     if let Err(error) = stream.close().await {
         tracing::debug!(target: LOG_TARGET, %error, "Binlog stream goodbye failed");
     }
-    scanned.map(|()| ddl)
+    scanned.map(|()| scan)
 }
 
 /// Why a table map's character sets cannot be read as text.
