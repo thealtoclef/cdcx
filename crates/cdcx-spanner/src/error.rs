@@ -31,6 +31,12 @@ pub enum Error {
     TableNotFound { table: String },
 
     #[error(
+        "Primary key column {column} of table {table} is generated, and change records leave generated columns out, \
+         so neither its changes nor its snapshot carry the table's row identity"
+    )]
+    KeyGenerated { table: String, column: String },
+
+    #[error(
         "Stop position {stop} is past the database's current time {current}: a read ends only at a time the \
          database has reached; read the stop position from the database"
     )]

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use cdcx_core::ChangeBatch;
 use cdcx_spanner::SpannerPosition;
 
-use crate::fixture::{Fixture, STREAM_DDL, all, rows};
+use crate::fixture::{Fixture, STREAM_DDL, all, identity, rows};
 
 const ITEMS: &str = "CREATE TABLE items (id INT64 NOT NULL, label STRING(MAX)) PRIMARY KEY (id)";
 
@@ -28,6 +28,7 @@ async fn reads_inserts_updates_and_deletes_between_two_timestamps() {
             "_cdc_op=delete id=2 label=two",
         ]
     );
+    assert!(batches.iter().all(|batch| identity(batch.batch()) == ["id"]));
     assert_eq!(position, stop);
 }
 

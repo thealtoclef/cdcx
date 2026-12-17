@@ -20,8 +20,9 @@ use cdcx_core::Error as CoreError;
 pub(crate) struct Relation {
     pub(crate) table: TableRef,
     columns: Vec<RelationColumn>,
-    /// positions of the primary key's columns when the table logs full old rows, whose updates carry no old key,
-    /// and for a snapshot, whose page ends at the last key read
+    /// positions of the row identity's columns: the primary key's, or the replica identity index's when the table has
+    /// no primary key. They mark the batch's identity, tell whether an update of a table logging full old rows
+    /// changed the key, and end a snapshot page at the last key read
     key: Vec<usize>,
 }
 
@@ -80,6 +81,20 @@ impl Relation {
         })
     }
 
+    /// The columns a Relation message flags as its replica identity's, in column order: the primary key's or the
+    /// identity index's, or every column of a table that logs full old rows.
+    pub(crate) fn flagged_key(body: &RelationBody) -> Result<Vec<String>> {
+        body.columns()
+            .iter()
+            .filter(|column| column.flags() & 1 == 1)
+            .map(|column| {
+                column.name().map(str::to_owned).map_err(|e| Error::MalformedRelation {
+                    message: format!("invalid column name: {e}"),
+                })
+            })
+            .collect()
+    }
+
     /// A table's columns as a snapshot reads them, with each column's type OID and type modifier.
     pub(crate) fn from_columns(
         table: TableRef,
@@ -100,8 +115,9 @@ impl Relation {
         })
     }
 
-    /// Sets the primary key: it tells whether an update of a table logging full old rows changed the key, and
-    /// where a snapshot page ends. `missing` is the error for a key column the relation does not have.
+    /// Sets the row identity: it marks the batch's identity, tells whether an update of a table logging full old
+    /// rows changed the key, and where a snapshot page ends. `missing` is the error for a key column the relation
+    /// does not have.
     pub(crate) fn with_key(mut self, key: &[String], missing: impl Fn(&TableRef, &str) -> Error) -> Result<Self> {
         self.key = key
             .iter()
@@ -115,7 +131,7 @@ impl Relation {
         Ok(self)
     }
 
-    /// Whether an update moved the row to another primary key; an unchanged TOAST value is not a change.
+    /// Whether an update moved the row to another row identity; an unchanged TOAST value is not a change.
     pub(crate) fn changes_key(&self, old: &[TupleData], new: &[TupleData]) -> bool {
         self.key.iter().any(|&index| match (old.get(index), new.get(index)) {
             (_, Some(TupleData::UnchangedToast)) => false,
@@ -234,7 +250,7 @@ impl TableBuffer {
     }
 
     /// Appends one row of `COPY ... TO STDOUT` text, which has no unchanged TOAST values, and sets `key` to its
-    /// primary key values, in key order.
+    /// row identity values, in key order.
     pub(crate) fn append_copy_row(
         &mut self,
         operation: Operation,
@@ -298,7 +314,13 @@ impl TableBuffer {
             })
         })?;
         let changes = self.changes.finish(Arc::new(self.positions.finish()))?;
-        Ok(ChangeBatch::try_new(table, data, changes, position)?)
+        Ok(ChangeBatch::try_new(
+            table,
+            data,
+            changes,
+            &self.relation.key,
+            position,
+        )?)
     }
 }
 

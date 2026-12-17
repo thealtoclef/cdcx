@@ -4,7 +4,9 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_cast::cast;
 use arrow_cast::display::array_value_to_string;
 use arrow_schema::DataType;
-use cdcx_core::{BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef};
+use cdcx_core::{
+    BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef, identity_columns,
+};
 use cdcx_spanner::{
     Connection, Credentials, ReadOptions, SnapshotOptions, SpannerPosition, SpannerReader, SpannerSnapshot,
     current_position, plan_snapshot,
@@ -228,6 +230,14 @@ pub fn table_ref(table: &str) -> TableRef {
 }
 
 /// Each row as `column=value` pairs, for the given columns.
+/// The columns a batch marks as its row identity.
+pub fn identity(batch: &RecordBatch) -> Vec<String> {
+    identity_columns(&batch.schema())
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 pub fn rows(batch: &RecordBatch, columns: &[&str]) -> Vec<String> {
     let arrays: Vec<ArrayRef> = columns
         .iter()

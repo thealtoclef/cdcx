@@ -6,7 +6,9 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::future::OptionFuture;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use postgres_replication::protocol::{LogicalReplicationMessage, ReplicaIdentity, ReplicationMessage, TupleData};
+use postgres_replication::protocol::{
+    LogicalReplicationMessage, RelationBody, ReplicaIdentity, ReplicationMessage, TupleData,
+};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_postgres::config::ReplicationMode;
@@ -15,7 +17,7 @@ use tokio_postgres::{Client, Config, CopyBothDuplex};
 use super::Lsn;
 use super::session::{
     CLOSE_TIMEOUT, Relation as CatalogRelation, check_publication, check_replica_identity, check_slot_plugin, connect,
-    disconnect, parse_config, query_lsn, quote_identifier, quote_literal, read_primary_key, read_table_oids,
+    disconnect, parse_config, query_lsn, quote_identifier, quote_literal, read_identity, read_table_oids,
     read_type_catalog, simple_query,
 };
 use super::table::{Relation, RowChange, TableBuffer};
@@ -70,27 +72,6 @@ pub async fn current_position(connection: &str) -> Result<Lsn> {
     let result = query_lsn(&client, "SELECT pg_current_wal_lsn()::text").await;
     disconnect(client, task).await;
     result
-}
-
-/// The primary key of a table that logs full old rows; an identity index is checked to be the primary key's again,
-/// since it may have changed since the read started.
-async fn read_current_key(
-    client: &Client,
-    table: &TableRef,
-    oid: u32,
-    identity: &ReplicaIdentity,
-) -> Result<Vec<String>> {
-    if matches!(identity, ReplicaIdentity::Index) {
-        check_replica_identity(client, table, &CatalogRelation::Oid(oid)).await?;
-        return Ok(Vec::new());
-    }
-    let key = read_primary_key(client, &CatalogRelation::Oid(oid)).await?;
-    if key.is_empty() {
-        return Err(Error::Core(CoreError::NoPrimaryKey {
-            table: table.to_string(),
-        }));
-    }
-    Ok(key.into_iter().map(|(name, _)| name).collect())
 }
 
 /// Checks the slot and the publication, and reads the requested tables' OIDs and the type catalog, on a plain
@@ -278,6 +259,37 @@ impl PostgresReader {
         Ok(client)
     }
 
+    /// The row identity's columns a Relation message stands for. Under a default or index identity they are the
+    /// columns it flags, an index identity checked again to be the primary key's on a table that has one, since it
+    /// may have changed since the read started. A table that logs full old rows flags every column and one that logs
+    /// none flags none, so its identity is read from the current catalog.
+    async fn read_relation_key(&mut self, table: &TableRef, body: &RelationBody, lsn: Lsn) -> Result<Vec<String>> {
+        let relation = CatalogRelation::Oid(body.rel_id());
+        let key = match body.replica_identity() {
+            ReplicaIdentity::Default => Relation::flagged_key(body)?,
+            ReplicaIdentity::Index => {
+                check_replica_identity(self.catalog_client().await?, table, &relation).await?;
+                Relation::flagged_key(body)?
+            }
+            ReplicaIdentity::Full | ReplicaIdentity::Nothing => {
+                read_identity(self.catalog_client().await?, table, &relation)
+                    .await?
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect()
+            }
+        };
+        // a table whose primary key was dropped when the change was written flags nothing, and its rows there have
+        // no identity to mark
+        if key.is_empty() {
+            return Err(Error::RelationWithoutIdentity {
+                table: table.to_string(),
+                lsn: lsn.to_string(),
+            });
+        }
+        Ok(key)
+    }
+
     /// Releases the connections of a read that failed.
     fn release(&mut self) {
         if let Some((_, task)) = self.catalog_session.take() {
@@ -406,12 +418,7 @@ impl PostgresReader {
                     }
                     resolved => resolved?,
                 };
-                let key = match body.replica_identity() {
-                    identity @ (ReplicaIdentity::Full | ReplicaIdentity::Index) => {
-                        read_current_key(self.catalog_client().await?, &table, body.rel_id(), identity).await?
-                    }
-                    _ => Vec::new(),
-                };
+                let key = self.read_relation_key(&table, &body, Lsn::from(lsn)).await?;
                 let relation = Arc::new(relation.with_key(&key, |table, column| Error::RelationKey {
                     table: table.to_string(),
                     column: column.to_owned(),

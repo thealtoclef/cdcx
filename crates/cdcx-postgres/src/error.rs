@@ -56,10 +56,17 @@ pub enum Error {
     ReplicaIdentityIndex { table: String, index: String },
 
     #[error(
-        "Primary key column {column} of table {table} is not in its Relation message at {lsn}: the key changed after \
+        "Row identity column {column} of table {table} is not in its Relation message at {lsn}: the key changed after \
          this point of the stream"
     )]
     RelationKey { table: String, column: String, lsn: String },
+
+    #[error(
+        "Relation message of table {table} at {lsn} flags no row identity column: the table had no primary key nor \
+         replica identity index when its changes there were written; take a new snapshot of the table and read its \
+         changes from after that position"
+    )]
+    RelationWithoutIdentity { table: String, lsn: String },
 
     #[error(
         "Replication slot {slot} confirmed {confirmed}, past the start position {start}: the changes in between are no \
@@ -124,7 +131,7 @@ pub enum Error {
     MalformedRelation { message: String },
 
     #[error(
-        "Primary key column {column} of table {table} is generated: a snapshot reads the columns pgoutput sends, \
+        "Row identity column {column} of table {table} is generated: a snapshot reads the columns pgoutput sends, \
          which leave it out, and pages by the key"
     )]
     SnapshotKeyColumn { table: String, column: String },

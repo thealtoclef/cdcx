@@ -4,6 +4,11 @@ The Spanner source of cdcx: bounded reads of a change stream, between two commit
 snapshots, as Arrow record batches. It reads GoogleSQL-dialect databases; PostgreSQL-dialect databases are not
 supported.
 
+A table's row identity, the columns a caller merges its rows on and a snapshot splits it by, is its primary key. Each
+batch marks those columns with the Arrow field metadata `cdcx.identity` set to `true`. A table declared with
+`PRIMARY KEY ()` has no key column, and a generated key column is left out of change records, so a read or a
+snapshot of either is rejected.
+
 A read needs a change stream that records whole rows: `value_capture_type` `NEW_ROW` or `NEW_ROW_AND_OLD_VALUES`,
 no `exclude_insert`, `exclude_update` or `exclude_delete`, `partition_mode` unset or
 `IMMUTABLE_KEY_RANGE`, and every requested table watched with all its columns.

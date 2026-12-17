@@ -26,11 +26,11 @@ the snapshot taken after it, must come after the slot.
 `prepare(connection, PrepareOptions { slot, publication, tables })` makes the source ready and returns the position
 to start from. The caller names the slot and the publication; neither has a default.
 
-- The publication must exist and publish every requested table, every operation and every column and row of
-  each, as a snapshot reads them: no column list, no row filter, no skipped operation, no generated columns.
-  Otherwise `prepare` fails, naming the publication and table, and creates nothing. A requested table with a
-  replica identity index other than its primary key fails too. The tables' owner creates it: what the source publishes is the
-  source's configuration, not cdcx's.
+- The publication must exist and publish every requested table, every operation and every column and row of each, as a
+  snapshot reads them: no column list, no row filter, no skipped operation, no generated columns. Otherwise
+  `prepare` fails, naming the publication and table, and creates nothing. A requested table without a row identity,
+  or with a primary key and a replica identity index on other columns, fails too. The tables' owner creates it: what
+  the source publishes is the source's configuration, not cdcx's.
 - An existing slot must use pgoutput, or `prepare` fails naming its plugin; its position is the one it confirmed
   last. A missing slot is created with pgoutput, and its position is the point it starts keeping changes from.
 

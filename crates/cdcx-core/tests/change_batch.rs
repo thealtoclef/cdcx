@@ -6,8 +6,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray, TimestampNanosecondArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use cdcx_core::{
-    COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumnsBuilder, Error, OPERATION_COLUMN, Operation, POSITION_COLUMN,
-    TableRef, UNCHANGED_COLUMN,
+    COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumnsBuilder, Error, IDENTITY_METADATA, OPERATION_COLUMN, Operation,
+    POSITION_COLUMN, TableRef, UNCHANGED_COLUMN, identity_columns,
 };
 
 fn data_batch(ids: Vec<i32>) -> RecordBatch {
@@ -45,6 +45,7 @@ fn change_batch_appends_metadata_columns_after_data() {
         TableRef::new("public", "orders"),
         data_batch(vec![1, 2]),
         changes,
+        &[0],
         20u64,
     )
     .unwrap();
@@ -114,6 +115,7 @@ fn change_batch_rejects_row_count_mismatch() {
         TableRef::new("public", "orders"),
         data_batch(vec![1, 2]),
         changes,
+        &[0],
         10u64,
     )
     .unwrap_err();
@@ -139,9 +141,62 @@ fn change_batch_rejects_data_column_with_reserved_prefix() {
     changes.append(Operation::Insert, 1_000);
     let changes = changes.finish(positions(vec![10])).unwrap();
 
-    let err = ChangeBatch::try_new(TableRef::new("public", "orders"), data, changes, 10u64).unwrap_err();
+    let err = ChangeBatch::try_new(TableRef::new("public", "orders"), data, changes, &[0], 10u64).unwrap_err();
     assert!(matches!(err, Error::ReservedColumnName { .. }), "{err}");
     assert!(err.to_string().contains("_cdc_op"), "{err}");
+}
+
+fn two_columns() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("label", DataType::Int32, true).with_metadata(std::collections::HashMap::from([(
+            "other".to_owned(),
+            "kept".to_owned(),
+        )])),
+    ]));
+    let column = || Arc::new(Int32Array::from(vec![1])) as ArrayRef;
+    RecordBatch::try_new(schema, vec![column(), column()]).unwrap()
+}
+
+fn one_insert() -> cdcx_core::ChangeColumns {
+    let mut changes = ChangeColumnsBuilder::new();
+    changes.append(Operation::Insert, 1_000);
+    changes.finish(positions(vec![10])).unwrap()
+}
+
+#[test]
+fn change_batch_marks_the_row_identity_columns_in_their_field_metadata() {
+    let batch = ChangeBatch::try_new(
+        TableRef::new("public", "orders"),
+        two_columns(),
+        one_insert(),
+        &[1],
+        10u64,
+    )
+    .unwrap();
+
+    let schema = batch.batch().schema();
+    assert_eq!(identity_columns(&schema), ["label"]);
+    assert_eq!(schema.field(0).metadata().get(IDENTITY_METADATA), None);
+    assert_eq!(
+        schema.field(1).metadata().get(IDENTITY_METADATA).map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        schema.field(1).metadata().get("other").map(String::as_str),
+        Some("kept")
+    );
+}
+
+#[test]
+fn change_batch_rejects_a_table_without_row_identity_or_one_past_its_columns() {
+    let table = TableRef::new("public", "orders");
+
+    let none = ChangeBatch::try_new(table.clone(), two_columns(), one_insert(), &[], 10u64).unwrap_err();
+    let past = ChangeBatch::try_new(table, two_columns(), one_insert(), &[2], 10u64).unwrap_err();
+
+    assert!(matches!(none, Error::NoRowIdentity { .. }), "{none}");
+    assert!(matches!(past, Error::IdentityColumnMissing { column: 2, .. }), "{past}");
 }
 
 #[test]

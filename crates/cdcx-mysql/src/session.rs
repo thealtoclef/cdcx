@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cdcx_core::{Error as CoreError, TableRef};
+use cdcx_core::{Error as CoreError, KeyColumn, TableRef};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Row, Value};
 
@@ -231,10 +232,16 @@ pub(crate) async fn check_start_available(conn: &mut Conn, start: &MysqlPosition
     }
 }
 
-/// A table's columns and primary key from the catalog, in the order the binlog writes them.
+/// A table's columns, in the order the binlog writes them, and its row identity, from the catalog.
 pub(crate) async fn read_relation(conn: &mut Conn, table: &TableRef) -> Result<Relation> {
+    Ok(read_table(conn, table).await?.0)
+}
+
+/// A table's relation, and its row identity's columns in key order, each with its full type as the catalog writes
+/// it (`bigint unsigned`, `varchar(36)`), which a snapshot bound is written as a literal of.
+pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Relation, Vec<KeyColumn>)> {
     let query = format!(
-        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME, NUMERIC_PRECISION, NUMERIC_SCALE \
+        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME, NUMERIC_PRECISION, NUMERIC_SCALE, EXTRA \
          FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
         quote_literal(&table.schema),
         quote_literal(&table.name)
@@ -246,10 +253,15 @@ pub(crate) async fn read_relation(conn: &mut Conn, table: &TableRef) -> Result<R
         });
     }
     let mut columns = Vec::with_capacity(rows.len());
+    let mut column_types = Vec::with_capacity(rows.len());
+    let mut virtual_columns = HashSet::new();
     for row in &rows {
         let name = required(row, 0, &query)?;
         let data_type = required(row, 1, &query)?;
         let column_type = required(row, 2, &query)?;
+        if required(row, 6, &query)?.contains("VIRTUAL GENERATED") {
+            virtual_columns.insert(name.clone());
+        }
         let charset = text(row, 3, &query)?;
         let number = |index| -> Result<Option<u64>> {
             text(row, index, &query)?
@@ -265,47 +277,84 @@ pub(crate) async fn read_relation(conn: &mut Conn, table: &TableRef) -> Result<R
                 column: name.clone(),
                 message: unsupported.0,
             })?;
+        column_types.push(column_type);
         columns.push(RelationColumn {
             name,
             mysql_type,
             redefined: None,
         });
     }
-    let key_names = read_primary_key(conn, table).await?;
-    if key_names.is_empty() {
-        return Err(Error::Core(CoreError::NoPrimaryKey {
-            table: table.to_string(),
-        }));
-    }
-    let key = key_names
+    let (names, primary_key) = read_identity(conn, table, &virtual_columns).await?;
+    let key: Vec<usize> = names
         .iter()
         .map(|name| {
             columns
                 .iter()
                 .position(|column| column.name == *name)
-                .ok_or_else(|| unexpected(&query, format!("no key column {name}")))
+                .ok_or_else(|| unexpected(&query, format!("no row identity column {name}")))
         })
         .collect::<Result<_>>()?;
-    Ok(Relation {
+    let key_columns = key
+        .iter()
+        .zip(names)
+        .map(|(&index, name)| KeyColumn {
+            name,
+            sql_type: column_types[index].clone(),
+        })
+        .collect();
+    let relation = Relation {
         table: table.clone(),
         columns,
         key,
-    })
+        primary_key,
+    };
+    Ok((relation, key_columns))
 }
 
-/// The primary key's columns, in key order.
-pub(crate) async fn read_primary_key(conn: &mut Conn, table: &TableRef) -> Result<Vec<String>> {
-    let query = format!(
-        "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
-         AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX",
-        quote_literal(&table.schema),
-        quote_literal(&table.name)
-    );
-    query_rows(conn, &query)
-        .await?
-        .iter()
-        .map(|row| required(row, 0, &query))
-        .collect()
+/// What a MySQL table without a row identity lacks, as the error for it names it.
+const IDENTITY: &str = "primary key, nor a unique index whose columns are all NOT NULL and whole, without a prefix, \
+                        an expression or a virtual generated column";
+
+/// The row identity's columns, in key order, and whether they are the primary key's: the primary key, or else the
+/// first unique index whose columns are all NOT NULL, whole and stored, which InnoDB clusters a table without a
+/// primary key on, and which the server then treats as its primary key; InnoDB never clusters on a virtual
+/// generated column. `SHOW INDEX` lists the indexes in the server's order, which puts the primary key first, then
+/// such unique indexes in their order in the table's definition.
+async fn read_identity(
+    conn: &mut Conn,
+    table: &TableRef,
+    virtual_columns: &HashSet<String>,
+) -> Result<(Vec<String>, bool)> {
+    let query = format!("SHOW INDEX FROM {}", quote_table_name(table));
+    let rows = query_rows(conn, &query).await?;
+    // each index's columns, in the order the server lists them, with whether each can identify a row
+    let mut indexes: Vec<(String, Vec<(String, bool)>)> = Vec::new();
+    for row in &rows {
+        let index = required(row, 2, &query)?;
+        let unique = required(row, 1, &query)? == "0";
+        // an expression's column is NULL
+        let column = text(row, 4, &query)?;
+        let not_null = required(row, 9, &query)?.is_empty();
+        let whole = text(row, 7, &query)?.is_none() && text(row, 14, &query)?.is_none();
+        let stored = column.as_ref().is_some_and(|column| !virtual_columns.contains(column));
+        // a primary key identifies a row whatever its columns, a prefix of one included, and InnoDB clusters on it
+        let identifies = index == "PRIMARY" || (unique && not_null && whole && stored);
+        let column = (column.unwrap_or_default(), identifies);
+        match indexes.last_mut() {
+            Some((name, columns)) if *name == index => columns.push(column),
+            _ => indexes.push((index, vec![column])),
+        }
+    }
+    indexes
+        .into_iter()
+        .find(|(_, columns)| columns.iter().all(|(_, identifies)| *identifies))
+        .map(|(index, columns)| (columns.into_iter().map(|(name, _)| name).collect(), index == "PRIMARY"))
+        .ok_or_else(|| {
+            Error::Core(CoreError::NoRowIdentity {
+                table: table.to_string(),
+                identity: IDENTITY.to_owned(),
+            })
+        })
 }
 
 /// Every requested table's relation, keyed by table.

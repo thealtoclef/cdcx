@@ -35,6 +35,9 @@ columns:
   their previous value, such as a Postgres TOAST value an update left alone. Their data column is NULL; the caller
   keeps the row's previous value.
 
+Each data column of the table's row identity, the columns a caller merges its rows on, carries the Arrow field
+metadata `cdcx.identity` set to `true`, so a caller with many tables declares no key for any of them.
+
 An engine may add metadata columns of its own after these. The prefix `_cdc_` is reserved. A source column using
 it is an error naming the table and column, never a rename. Operations mix within a batch, so a batch keeps
 stream order across inserts, updates and deletes.
@@ -46,7 +49,7 @@ pyo3-arrow needs.
 
 ## Consequences
 
-- Delivery is at-least-once. The caller's merge on the primary key removes rows replayed from a stored position.
+- Delivery is at-least-once. The caller's merge on the row identity removes rows replayed from a stored position.
 - The caller must store the position of the last batch it loaded, and pass it as the next start.
 - Metadata columns travel with the data, so the caller loads a batch without per-row Python.
 - Engine-specific position shapes and column types are decided per engine, without changing this contract.

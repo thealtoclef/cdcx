@@ -301,6 +301,8 @@ pub struct SpannerSnapshot {
 /// A chunk being read: its partitions not yet executed, and the rows of the one being read.
 struct ChunkRead {
     columns: Vec<String>,
+    /// positions of the primary key's columns among `columns`
+    key: Vec<usize>,
     /// the transaction's read timestamp, each row's commit time as a snapshot row
     read_at: i64,
     partitions: VecDeque<Partition>,
@@ -345,6 +347,17 @@ impl SpannerSnapshot {
         check_chunk_key(&self.chunk, &key_columns)?;
         let key = KeyTypes::parse(table, &key_columns)?;
         let columns = read_columns(&self.client, table).await?;
+        let key_positions = key_columns
+            .iter()
+            .map(|column| {
+                columns.iter().position(|name| *name == column.name).ok_or_else(|| {
+                    unexpected(
+                        &format!("reading the columns of table {table}"),
+                        format!("no primary key column {}", column.name),
+                    )
+                })
+            })
+            .collect::<Result<_>>()?;
         let mut filter = RangeFilter::default();
         if let Some(start) = &self.chunk.start {
             filter.add(&key, start, Bound::AtOrAfter)?;
@@ -388,6 +401,7 @@ impl SpannerSnapshot {
         );
         Ok(ChunkRead {
             columns,
+            key: key_positions,
             read_at,
             partitions: partitions.into(),
             current: None,
@@ -483,7 +497,7 @@ impl SpannerSnapshot {
     /// has the same.
     fn relation(&self, read: &mut ChunkRead, rows: &ResultSet) -> Result<Option<Arc<Relation>>> {
         let table = &self.chunk.table;
-        let Some(relation) = type_partition(table, &read.columns, rows.metadata().column_types())? else {
+        let Some(relation) = type_partition(table, &read.columns, &read.key, rows.metadata().column_types())? else {
             return Ok(None);
         };
         match &read.relation {
@@ -499,7 +513,7 @@ impl SpannerSnapshot {
 
 /// The relation of a partition's rows, or `None` when its result has no column types: Spanner sends none for a
 /// partition that holds no rows.
-fn type_partition(table: &TableRef, columns: &[String], types: &[Type]) -> Result<Option<Relation>> {
+fn type_partition(table: &TableRef, columns: &[String], key: &[usize], types: &[Type]) -> Result<Option<Relation>> {
     if types.is_empty() {
         return Ok(None);
     }
@@ -523,7 +537,10 @@ fn type_partition(table: &TableRef, columns: &[String], types: &[Type]) -> Resul
             })
         })
         .collect::<Result<_>>()?;
-    Ok(Some(Relation { columns }))
+    Ok(Some(Relation {
+        columns,
+        key: key.to_vec(),
+    }))
 }
 
 impl BatchStream for SpannerSnapshot {
@@ -728,7 +745,7 @@ mod tests {
             google_cloud_spanner::types::string(),
         ];
 
-        let relation = type_partition(&TableRef::new("", "snap"), &columns(), &types).unwrap();
+        let relation = type_partition(&TableRef::new("", "snap"), &columns(), &[0], &types).unwrap();
 
         let relation = relation.unwrap();
         assert_eq!(relation.columns[0].name, "id");
@@ -738,7 +755,7 @@ mod tests {
 
     #[test]
     fn leaves_a_partition_without_column_types_untyped() {
-        let relation = type_partition(&TableRef::new("", "snap"), &columns(), &[]).unwrap();
+        let relation = type_partition(&TableRef::new("", "snap"), &columns(), &[0], &[]).unwrap();
 
         assert!(relation.is_none());
     }
@@ -747,7 +764,7 @@ mod tests {
     fn fails_on_a_partition_typing_fewer_columns_than_it_selects() {
         let types = [google_cloud_spanner::types::int64()];
 
-        let err = type_partition(&TableRef::new("", "snap"), &columns(), &types)
+        let err = type_partition(&TableRef::new("", "snap"), &columns(), &[0], &types)
             .unwrap_err()
             .to_string();
 

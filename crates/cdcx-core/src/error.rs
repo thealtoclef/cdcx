@@ -46,13 +46,24 @@ pub enum Error {
     #[error("Snapshot chunk size must be at least one row")]
     InvalidChunkRows,
 
-    #[error("Table {table} has no primary key, which a snapshot splits it by and a merge of its changes needs")]
-    NoPrimaryKey { table: String },
+    /// `identity` names what the table lacks, as its source defines a row identity
+    #[error(
+        "Table {table} has no {identity}, so its rows cannot be identified: a snapshot splits a table by its row \
+         identity and a merge of its changes needs it; add a primary key"
+    )]
+    NoRowIdentity { table: String, identity: String },
+
+    #[error("Row identity of table {table} names column {column}, past its {columns} columns")]
+    IdentityColumnMissing {
+        table: String,
+        column: usize,
+        columns: usize,
+    },
 
     #[error("Snapshot chunk bound of table {table} holds NULL in key column {column}, which is never NULL")]
     NullKeyBound { table: String, column: String },
 
-    #[error("Primary key of table {table} is ({current}) but the snapshot chunk was planned on ({planned})")]
+    #[error("Row identity of table {table} is ({current}) but the snapshot chunk was planned on ({planned})")]
     SnapshotKeyChanged {
         table: String,
         planned: String,

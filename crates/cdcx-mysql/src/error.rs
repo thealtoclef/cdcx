@@ -72,7 +72,7 @@ pub enum Error {
     SchemaMismatch { table: String, message: String },
 
     #[error(
-        "Columns of table {table} before the DDL at binlog position {position} cannot be named: {reason}; take a new \
+        "Table {table} cannot be read before the DDL at binlog position {position}: {reason}; take a new \
          snapshot of the table and read its changes from that position"
     )]
     ColumnsUnknown {

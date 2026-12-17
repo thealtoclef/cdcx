@@ -5,7 +5,9 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_cast::cast;
 use arrow_cast::display::array_value_to_string;
 use arrow_schema::DataType;
-use cdcx_core::{BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef};
+use cdcx_core::{
+    BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef, identity_columns,
+};
 use cdcx_postgres::{
     Lsn, PostgresReader, PostgresSnapshot, ReadOptions, SnapshotOptions, current_position, plan_snapshot,
 };
@@ -202,6 +204,14 @@ pub async fn read_all_from(connection: &str, options: ReadOptions) -> (Vec<Chang
         batches.push(batch);
     }
     (batches, reader.position())
+}
+
+/// The columns a batch marks as its row identity.
+pub fn identity(batch: &RecordBatch) -> Vec<String> {
+    identity_columns(&batch.schema())
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// rows as `column=value` strings, for compact assertions

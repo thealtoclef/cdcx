@@ -8,7 +8,8 @@
 
 use cdcx_core::TableRef;
 use sqlparser::ast::{
-    AlterTableOperation, AlterTablePartitionOperation, ObjectName, ObjectType, RenameTableNameKind, Statement, Truncate,
+    AlterTableOperation, AlterTablePartitionOperation, ColumnOption, CreateIndex, Expr, IndexColumn, ObjectName,
+    ObjectType, RenameTableNameKind, Statement, TableConstraint, Truncate,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::keywords::Keyword;
@@ -53,7 +54,10 @@ pub(crate) enum ColumnChange {
     },
     /// the table renamed
     RenameTable(TableRef),
-    /// a change of something other than the columns' names, order or types: an index, a default, an option
+    /// a change of an index that may be the table's row identity
+    Identity(IdentityChange),
+    /// a change of something other than the columns' names, order or types, or the indexes that may identify a
+    /// row: a plain index, a default, an option
     Other,
     /// an operation that adds or removes rows without writing them to the binlog, such as `DROP PARTITION`, named
     /// as the statement wrote it; it leaves the columns as they were. `EXCHANGE PARTITION` also swaps the rows of
@@ -66,8 +70,19 @@ pub(crate) enum ColumnChange {
     Unknown(String),
 }
 
+/// A change of the indexes that may be a table's row identity: its primary key, or a unique index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdentityChange {
+    /// the primary key added or dropped
+    PrimaryKey,
+    /// a unique index added, on these columns, each written as the statement wrote it
+    Unique(Vec<String>),
+    /// an index dropped, which the statement names without saying whether it was unique
+    IndexDropped,
+}
+
 /// The table DDL in a statement the binlog logged, with unqualified names in `schema`, the statement's default
-/// database. A statement that is not table DDL (a `GRANT`, a `CREATE INDEX`, a temporary table) has none.
+/// database. A statement that is not table DDL (a `GRANT`, a plain `CREATE INDEX`, a temporary table) has none.
 pub(crate) fn parse_ddl(sql: &str, schema: &str) -> Result<Vec<Ddl>, String> {
     let cannot_parse = |e: ParserError| format!("cannot parse `{sql}`: {e}");
     let parsed = match leading_words(sql).as_slice() {
@@ -116,7 +131,10 @@ pub(crate) fn is_statement_change(sql: &str) -> bool {
 fn is_other_table_ddl(first: &str, second: &str) -> bool {
     matches!(
         (first, second),
-        ("RENAME", "TABLE") | ("DROP", "TABLE" | "DATABASE" | "SCHEMA") | ("TRUNCATE", _)
+        ("RENAME", "TABLE")
+            | ("DROP", "TABLE" | "DATABASE" | "SCHEMA" | "INDEX")
+            | ("CREATE", "UNIQUE")
+            | ("TRUNCATE", _)
     )
 }
 
@@ -191,6 +209,23 @@ fn statement_ddl(statement: Statement, schema: &str) -> Result<Vec<Ddl>, String>
             .iter()
             .map(|name| single_ident(name).map(Ddl::DropDatabase))
             .collect::<Result<_, _>>()?,
+        Statement::Drop {
+            object_type: ObjectType::Index,
+            table: Some(name),
+            ..
+        } => vec![Ddl::Alter {
+            table: table(&name)?,
+            changes: vec![ColumnChange::Identity(IdentityChange::IndexDropped)],
+        }],
+        Statement::CreateIndex(CreateIndex {
+            table_name,
+            columns,
+            unique: true,
+            ..
+        }) => vec![Ddl::Alter {
+            table: table(&table_name)?,
+            changes: vec![ColumnChange::Identity(IdentityChange::Unique(index_columns(&columns)))],
+        }],
         Statement::RenameTable(renames) => renames
             .iter()
             .map(|rename| {
@@ -210,13 +245,33 @@ fn statement_ddl(statement: Statement, schema: &str) -> Result<Vec<Ddl>, String>
 
 fn column_changes(operation: &AlterTableOperation, schema: &str) -> Result<Vec<ColumnChange>, String> {
     use AlterTableOperation as Op;
+    let inline = |name: &str, options: &mut dyn Iterator<Item = &ColumnOption>| -> Vec<ColumnChange> {
+        options
+            .filter_map(|option| match option {
+                ColumnOption::PrimaryKey(_) => Some(ColumnChange::Identity(IdentityChange::PrimaryKey)),
+                ColumnOption::Unique(_) => Some(ColumnChange::Identity(IdentityChange::Unique(vec![name.to_owned()]))),
+                _ => None,
+            })
+            .collect()
+    };
     let change = match operation {
-        Op::AddColumn { column_def, .. } => ColumnChange::Add(column_def.name.value.clone()),
+        Op::AddColumn { column_def, .. } => {
+            let name = &column_def.name.value;
+            let mut changes = vec![ColumnChange::Add(name.clone())];
+            changes.extend(inline(
+                name,
+                &mut column_def.options.iter().map(|option| &option.option),
+            ));
+            return Ok(changes);
+        }
         Op::AddColumns { column_defs, .. } => {
-            return Ok(column_defs
-                .iter()
-                .map(|column| ColumnChange::Add(column.name.value.clone()))
-                .collect());
+            let mut changes = Vec::new();
+            for column in column_defs {
+                let name = &column.name.value;
+                changes.push(ColumnChange::Add(name.clone()));
+                changes.extend(inline(name, &mut column.options.iter().map(|option| &option.option)));
+            }
+            return Ok(changes);
         }
         Op::DropColumn { column_names, .. } => match column_names.as_slice() {
             [name] => ColumnChange::Drop(name.value.clone()),
@@ -233,21 +288,41 @@ fn column_changes(operation: &AlterTableOperation, schema: &str) -> Result<Vec<C
             old_name,
             new_name,
             column_position,
+            options,
             ..
-        } => ColumnChange::Change {
-            from: old_name.value.clone(),
-            to: new_name.value.clone(),
-            moved: column_position.is_some(),
-        },
+        } => {
+            let mut changes = vec![ColumnChange::Change {
+                from: old_name.value.clone(),
+                to: new_name.value.clone(),
+                moved: column_position.is_some(),
+            }];
+            changes.extend(inline(&new_name.value, &mut options.iter()));
+            return Ok(changes);
+        }
         Op::ModifyColumn {
             col_name,
             column_position,
+            options,
             ..
-        } => ColumnChange::Change {
-            from: col_name.value.clone(),
-            to: col_name.value.clone(),
-            moved: column_position.is_some(),
+        } => {
+            let mut changes = vec![ColumnChange::Change {
+                from: col_name.value.clone(),
+                to: col_name.value.clone(),
+                moved: column_position.is_some(),
+            }];
+            changes.extend(inline(&col_name.value, &mut options.iter()));
+            return Ok(changes);
+        }
+        Op::AddConstraint { constraint, .. } => match constraint {
+            TableConstraint::PrimaryKey(_) => ColumnChange::Identity(IdentityChange::PrimaryKey),
+            TableConstraint::Unique(unique) => {
+                ColumnChange::Identity(IdentityChange::Unique(index_columns(&unique.columns)))
+            }
+            _ => ColumnChange::Other,
         },
+        Op::DropPrimaryKey { .. } => ColumnChange::Identity(IdentityChange::PrimaryKey),
+        // MySQL's DROP CONSTRAINT drops a unique index as well as a check or a foreign key
+        Op::DropIndex { .. } | Op::DropConstraint { .. } => ColumnChange::Identity(IdentityChange::IndexDropped),
         Op::RenameTable { table_name } => {
             let name = match table_name {
                 RenameTableNameKind::As(name) | RenameTableNameKind::To(name) => name,
@@ -256,11 +331,7 @@ fn column_changes(operation: &AlterTableOperation, schema: &str) -> Result<Vec<C
         }
         // a character set conversion keeps the columns; the binlog gives the character set each row was written in
         Op::ConvertToCharacterSet { .. }
-        | Op::AddConstraint { .. }
-        | Op::DropConstraint { .. }
-        | Op::DropPrimaryKey { .. }
         | Op::DropForeignKey { .. }
-        | Op::DropIndex { .. }
         | Op::RenameConstraint { .. }
         | Op::RenameIndex { .. }
         | Op::AlterColumn { .. }
@@ -299,6 +370,17 @@ fn partition_change(operation: &AlterTablePartitionOperation, schema: &str) -> R
         Op::Drop(_) | Op::Truncate(_) | Op::DiscardTablespace(_) | Op::ImportTablespace(_) => bypassed(operation),
         _ => ColumnChange::Other,
     })
+}
+
+/// An index's columns as the statement wrote them: a column's name, or a prefix or expression as its text.
+fn index_columns(columns: &[IndexColumn]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|column| match &column.column.expr {
+            Expr::Identifier(ident) => ident.value.clone(),
+            other => other.to_string(),
+        })
+        .collect()
 }
 
 fn bypassed(operation: &impl std::fmt::Display) -> ColumnChange {
@@ -354,6 +436,54 @@ mod tests {
         ] {
             assert_eq!(parse_ddl(sql, "app").unwrap(), [], "{sql}");
         }
+    }
+
+    #[test]
+    fn reads_the_changes_of_the_indexes_that_may_identify_a_row() {
+        let identity = |change| ColumnChange::Identity(change);
+        let alter = |changes| {
+            vec![Ddl::Alter {
+                table: t("items"),
+                changes,
+            }]
+        };
+
+        assert_eq!(
+            parse_ddl("CREATE UNIQUE INDEX by_code ON items (code, part)", "app").unwrap(),
+            alter(vec![identity(IdentityChange::Unique(vec![
+                "code".into(),
+                "part".into()
+            ]))])
+        );
+        assert_eq!(
+            parse_ddl("DROP INDEX by_code ON items", "app").unwrap(),
+            alter(vec![identity(IdentityChange::IndexDropped)])
+        );
+        assert_eq!(
+            parse_ddl(
+                "ALTER TABLE items DROP PRIMARY KEY, ADD PRIMARY KEY (code), ADD UNIQUE KEY u (part), ADD KEY k (part)",
+                "app"
+            )
+            .unwrap(),
+            alter(vec![
+                identity(IdentityChange::PrimaryKey),
+                identity(IdentityChange::PrimaryKey),
+                identity(IdentityChange::Unique(vec!["part".into()])),
+                ColumnChange::Other,
+            ])
+        );
+        assert_eq!(
+            parse_ddl(
+                "ALTER TABLE items ADD COLUMN serial int NOT NULL UNIQUE, DROP INDEX u",
+                "app"
+            )
+            .unwrap(),
+            alter(vec![
+                ColumnChange::Add("serial".into()),
+                identity(IdentityChange::Unique(vec!["serial".into()])),
+                identity(IdentityChange::IndexDropped),
+            ])
+        );
     }
 
     #[test]

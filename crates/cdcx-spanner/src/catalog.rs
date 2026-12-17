@@ -197,13 +197,16 @@ pub(crate) async fn read_columns(client: &DatabaseClient, table: &TableRef) -> R
 }
 
 /// The primary key's columns in key order, each typed as the catalog writes it, with ` NOT NULL` for a column that
-/// cannot be NULL, then ` DESC` for a descending key column.
+/// cannot be NULL, then ` DESC` for a descending key column. The primary key is the table's row identity: a table
+/// declared with `PRIMARY KEY ()`, which holds one row, has none, and one with a generated key column has none a
+/// change record carries.
 pub(crate) async fn read_key(client: &DatabaseClient, table: &TableRef) -> Result<Vec<KeyColumn>> {
     let context = format!("reading the primary key of table {table}");
     let rows = query_rows(
         client,
         Statement::builder(
-            "SELECT k.COLUMN_NAME, c.SPANNER_TYPE, c.IS_NULLABLE, k.COLUMN_ORDERING FROM INFORMATION_SCHEMA.INDEX_COLUMNS k \
+            "SELECT k.COLUMN_NAME, c.SPANNER_TYPE, c.IS_NULLABLE, k.COLUMN_ORDERING, c.IS_GENERATED \
+             FROM INFORMATION_SCHEMA.INDEX_COLUMNS k \
              JOIN INFORMATION_SCHEMA.COLUMNS c ON c.TABLE_SCHEMA = k.TABLE_SCHEMA \
              AND c.TABLE_NAME = k.TABLE_NAME AND c.COLUMN_NAME = k.COLUMN_NAME \
              WHERE k.TABLE_SCHEMA = @schema AND k.TABLE_NAME = @name AND k.INDEX_TYPE = 'PRIMARY_KEY' \
@@ -215,8 +218,23 @@ pub(crate) async fn read_key(client: &DatabaseClient, table: &TableRef) -> Resul
         &context,
     )
     .await?;
+    if rows.is_empty() {
+        // a table that does not exist has no key either
+        read_columns(client, table).await?;
+        return Err(Error::Core(cdcx_core::Error::NoRowIdentity {
+            table: table.to_string(),
+            identity: "primary key column, as it is declared with PRIMARY KEY ()".to_owned(),
+        }));
+    }
     rows.iter()
         .map(|row| {
+            let name = required(row, 0, &context)?;
+            if required(row, 4, &context)? != "NEVER" {
+                return Err(Error::KeyGenerated {
+                    table: table.to_string(),
+                    column: name,
+                });
+            }
             let nullable = required(row, 2, &context)? == "YES";
             let ordering = required(row, 3, &context)?;
             let descending = match ordering.as_str() {
@@ -225,7 +243,7 @@ pub(crate) async fn read_key(client: &DatabaseClient, table: &TableRef) -> Resul
                 other => return Err(unexpected(&context, format!("key column ordering {other}"))),
             };
             Ok(KeyColumn {
-                name: required(row, 0, &context)?,
+                name,
                 sql_type: format!(
                     "{}{}{}",
                     required(row, 1, &context)?,

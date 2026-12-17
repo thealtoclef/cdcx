@@ -6,7 +6,7 @@ use tokio_postgres::Client;
 
 use super::session::{
     Relation as CatalogRelation, connect, disconnect, parse_config, query_value, quote_identifier, quote_literal,
-    quote_table_name, read_primary_key, read_rows, read_type_catalog, simple_query,
+    quote_table_name, read_identity, read_rows, read_type_catalog, simple_query,
 };
 use super::table::{Relation, TableBuffer};
 use cdcx_core::{
@@ -32,7 +32,7 @@ pub struct SnapshotOptions {
     pub batch_bytes: usize,
 }
 
-/// A table as a snapshot reads it: how to name it in a query and its primary key's columns and types.
+/// A table as a snapshot reads it: how to name it in a query and its row identity's columns and types.
 struct KeyedTable {
     /// the table's OID, which tells it from a table created again under its name
     oid: String,
@@ -114,7 +114,7 @@ async fn read_chunk_leaf(
     Ok(leaf)
 }
 
-/// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its primary key. It steps
+/// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its row identity. It steps
 /// through the key's index one chunk at a time, so each planning query reads at most `chunk_rows` index entries.
 /// A partitioned table is split along its leaf partitions, each chunk reading one leaf. The first chunk of the
 /// table, or of each leaf, is open at its start and the last at its end, so rows with keys added after planning
@@ -204,7 +204,7 @@ impl SnapshotSource for KeyRanges<'_> {
                     .ok_or_else(|| {
                         Error::from(CoreError::UnexpectedResult {
                             query: query.clone(),
-                            message: "a primary key value is NULL".to_owned(),
+                            message: "a row identity value is NULL".to_owned(),
                         })
                     })
             })
@@ -238,7 +238,7 @@ fn build_key_filter(key: &[KeyColumn], start: Option<&[String]>, end: Option<&[S
 }
 
 /// The `COPY` of one page of a chunk: the `limit` rows after `after`, or from the chunk's `start` for the first
-/// page, up to its `end`, in key order, so the primary key's index serves the range and the order.
+/// page, up to its `end`, in key order, so the row identity's index serves the range and the order.
 fn build_page_copy(
     table: &KeyedTable,
     columns: &[(String, u32, i32)],
@@ -292,7 +292,7 @@ fn build_key_values(key: &[KeyColumn], values: &[String]) -> String {
     format!("({})", values.join(", "))
 }
 
-/// The table's relation kind and primary key; a snapshot reads tables and partitioned tables that have one.
+/// The table's relation kind and row identity; a snapshot reads tables and partitioned tables that have one.
 async fn read_keyed_table(client: &Client, table: &TableRef) -> Result<KeyedTable> {
     let qualified = quote_table_name(table);
     let query = format!(
@@ -317,7 +317,7 @@ async fn read_keyed_table(client: &Client, table: &TableRef) -> Result<KeyedTabl
             });
         }
     };
-    let key: Vec<KeyColumn> = read_primary_key(client, &CatalogRelation::Named(table))
+    let key: Vec<KeyColumn> = read_identity(client, table, &CatalogRelation::Named(table))
         .await?
         .into_iter()
         .map(|(name, sql_type)| KeyColumn { name, sql_type })
@@ -326,7 +326,8 @@ async fn read_keyed_table(client: &Client, table: &TableRef) -> Result<KeyedTabl
 }
 
 impl KeyedTable {
-    /// The table read through one of its leaf partitions, which holds its own index of the primary key.
+    /// The table read through one of its leaf partitions, which holds its own index of the row identity, as a
+    /// unique index of a partitioned table is one on each partition.
     fn on_leaf(&self, leaf: &Leaf) -> Self {
         Self {
             oid: self.oid.clone(),
@@ -374,7 +375,7 @@ pub struct PostgresSnapshot {
 }
 
 impl PostgresSnapshot {
-    /// Checks that the table still has the chunk's primary key, then reads nothing until the first batch.
+    /// Checks that the table still has the chunk's row identity, then reads nothing until the first batch.
     pub async fn start(connection: &str, options: SnapshotOptions) -> Result<Self> {
         BatchSize {
             rows: options.batch_rows,
@@ -484,7 +485,7 @@ impl PostgresSnapshot {
         );
     }
 
-    /// The table as the page reads it, and its columns: checked to still be the table, primary key and partition
+    /// The table as the page reads it, and its columns: checked to still be the table, row identity and partition
     /// the chunk was read from so far.
     async fn read_definition(&self, client: &Client) -> Result<(KeyedTable, Vec<(String, u32, i32)>)> {
         let table = read_keyed_table(client, &self.chunk.table).await?;
@@ -591,7 +592,7 @@ impl PostgresSnapshot {
                 .collect::<Option<Vec<String>>>()
                 .ok_or_else(|| Error::MalformedSnapshotRow {
                     table: self.chunk.table.to_string(),
-                    message: "a primary key value is NULL".to_owned(),
+                    message: "a row identity value is NULL".to_owned(),
                 })?,
         );
         self.page_rows = size_next_page(

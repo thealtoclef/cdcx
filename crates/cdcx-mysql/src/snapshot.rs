@@ -10,7 +10,7 @@ use mysql_async::{Conn, Value};
 
 use crate::session::{
     connect, disconnect, parse_opts, query_drop, query_rows, quote_identifier, quote_literal, quote_table_name,
-    read_relation, required, text, unexpected,
+    read_table, required, text, unexpected,
 };
 use crate::table::{Relation, TableBuffer};
 use crate::types::{Cell, Source};
@@ -32,7 +32,7 @@ pub struct SnapshotOptions {
     pub batch_bytes: usize,
 }
 
-/// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its primary key. It steps
+/// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its row identity. It steps
 /// through the key's index one chunk at a time, so each planning query reads at most `chunk_rows` index entries.
 /// A partitioned table is split along its partitions, each chunk reading one. The first chunk of the table, or of
 /// each partition, is open at its start and the last at its end, so rows with keys added after planning are still
@@ -100,7 +100,7 @@ impl SnapshotSource for Planner<'_> {
     }
 }
 
-/// The table, or one partition of it, which holds its own index of the primary key.
+/// The table, or one partition of it, which holds its own index of the row identity.
 fn build_from(table: &TableRef, partition: Option<&str>) -> String {
     match partition {
         Some(partition) => format!(
@@ -174,27 +174,9 @@ fn describe_partitions(partitions: &[CatalogPartition]) -> Vec<SnapshotPartition
         .collect()
 }
 
-/// The primary key's columns, in key order, each with its full type as the catalog writes it (`bigint unsigned`,
-/// `varchar(36)`), which a bound is written as a literal of.
+/// The row identity's columns, in key order, each with its full type as the catalog writes it.
 async fn read_key(conn: &mut Conn, table: &TableRef) -> Result<Vec<KeyColumn>> {
-    let query = format!(
-        "SELECT s.COLUMN_NAME, c.COLUMN_TYPE FROM information_schema.STATISTICS s \
-         JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = s.TABLE_SCHEMA AND c.TABLE_NAME = s.TABLE_NAME \
-         AND c.COLUMN_NAME = s.COLUMN_NAME \
-         WHERE s.TABLE_SCHEMA = {} AND s.TABLE_NAME = {} AND s.INDEX_NAME = 'PRIMARY' ORDER BY s.SEQ_IN_INDEX",
-        quote_literal(&table.schema),
-        quote_literal(&table.name)
-    );
-    query_rows(conn, &query)
-        .await?
-        .iter()
-        .map(|row| {
-            Ok(KeyColumn {
-                name: required(row, 0, &query)?,
-                sql_type: required(row, 1, &query)?,
-            })
-        })
-        .collect()
+    Ok(read_table(conn, table).await?.1)
 }
 
 /// How a key's text form is written: hexadecimal for binary strings, whose bytes need not be text, and MySQL's
@@ -277,7 +259,7 @@ enum Bound {
 }
 
 /// `WHERE` rows whose key is in a range, as comparisons of the key's columns in key order spelled out: MySQL
-/// serves them from the primary key's index.
+/// serves them from the row identity's index, which InnoDB clusters the table on.
 fn build_range_filter(key: &[KeyColumn], lower: Option<(&[String], Bound)>, end: Option<&[String]>) -> Result<String> {
     let predicates = [lower, end.map(|end| (end, Bound::Before))]
         .into_iter()
@@ -344,7 +326,7 @@ pub struct MysqlSnapshot {
 }
 
 impl MysqlSnapshot {
-    /// Checks that the table still has the chunk's primary key and partition bound, then reads nothing until the
+    /// Checks that the table still has the chunk's row identity and partition bound, then reads nothing until the
     /// first batch.
     pub async fn start(connection: &str, options: SnapshotOptions) -> Result<Self> {
         let limits = BatchSize {
@@ -437,10 +419,10 @@ impl MysqlSnapshot {
     /// Reads the next page: the batch, and whether the chunk has no rows after it.
     async fn read_page(&mut self, conn: &mut Conn) -> Result<Option<(TableBuffer, bool)>> {
         let table = self.chunk.table.clone();
-        let key = read_key(conn, &table).await?;
+        let (relation, key) = read_table(conn, &table).await?;
         check_chunk_key(&self.chunk, &key)?;
         check_chunk_partition(&self.chunk, &read_partitions(conn, &table).await?)?;
-        let relation = Arc::new(read_relation(conn, &table).await?);
+        let relation = Arc::new(relation);
         // a changed definition starts a batch of its own, as it does for changes
         let relation = match &self.relation {
             Some(previous) if **previous == *relation => Arc::clone(previous),

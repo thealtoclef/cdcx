@@ -35,6 +35,7 @@ pub(crate) struct RecordColumn {
     /// the column's type as Spanner describes it, such as `{"code":"INT64"}`
     pub(crate) spanner_type: Json,
     pub(crate) ordinal_position: i64,
+    pub(crate) is_primary_key: bool,
 }
 
 /// One changed row: its key, and its values after and before the change, by column name.
@@ -122,6 +123,9 @@ fn decode_data_change(json: &Json) -> Result<DataChange, String> {
                 ordinal_position: text(column, "ordinal_position")?
                     .parse()
                     .map_err(|_| "ordinal_position is not an integer".to_owned())?,
+                is_primary_key: field(column, "is_primary_key")?
+                    .as_bool()
+                    .ok_or("field is_primary_key is not a bool")?,
             })
         })
         .collect::<Result<_, String>>()?;

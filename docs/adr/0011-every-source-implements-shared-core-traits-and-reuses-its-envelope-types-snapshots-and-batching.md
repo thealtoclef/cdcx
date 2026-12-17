@@ -2,7 +2,7 @@
 
 cdcx reads several database engines. Much of a reader is the same whatever the engine: the change envelope and its
 metadata columns, the Arrow type of each kind of value, the batch size limits, a read that stays failed after an
-error, and snapshots by primary key ranges. Written per engine, these drift apart: the same uuid typed two ways, a
+error, and snapshots by row identity ranges. Written per engine, these drift apart: the same uuid typed two ways, a
 failure handled differently, a snapshot planner fixed in one engine and not another.
 
 RisingWave splits its CDC the same way: one backfill executor, and per engine an `ExternalTableReader` that

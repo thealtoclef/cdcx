@@ -8,10 +8,12 @@ use cdcx_core::{ChangeBatch, ChangeColumnsBuilder, Error as CoreError, Operation
 use crate::types::{Cell, SpannerType, build_array};
 use crate::{Error, Result};
 
-/// A table's columns, in their order in the table.
+/// A table's columns, in their order in the table, and its primary key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Relation {
     pub(crate) columns: Vec<RelationColumn>,
+    /// positions of the primary key's columns, the table's row identity
+    pub(crate) key: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +102,12 @@ impl TableBuffer {
             })
         })?;
         let changes = self.changes.finish(Arc::new(self.positions.finish()))?;
-        Ok(ChangeBatch::try_new(table, data, changes, position)?)
+        Ok(ChangeBatch::try_new(
+            table,
+            data,
+            changes,
+            &self.relation.key,
+            position,
+        )?)
     }
 }

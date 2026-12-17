@@ -1,7 +1,7 @@
 use cdcx_core::BatchStream;
 use cdcx_postgres::PostgresReader;
 
-use crate::fixture::{Fixture, rows};
+use crate::fixture::{Fixture, identity, rows};
 
 #[tokio::test]
 async fn emits_a_delete_of_the_old_key_when_a_full_identity_update_changes_the_key() {
@@ -37,6 +37,7 @@ async fn emits_a_delete_of_the_old_key_when_a_full_identity_update_changes_the_k
             "id=2 label=b _cdc_op=update _cdc_unchanged=[]",
         ]
     );
+    assert!(batches.iter().all(|batch| identity(batch.batch()) == ["id"]));
     let bigs: Vec<String> = batches.iter().flat_map(|b| rows(b.batch(), &["big"])).collect();
     assert!(
         bigs.iter().all(|big| big.len() == "big=".len() + 128000),
@@ -73,6 +74,92 @@ async fn lists_an_unchanged_toast_value_that_a_default_identity_key_change_does_
             "id=1 _cdc_op=delete _cdc_unchanged=[]",
             "id=2 _cdc_op=update _cdc_unchanged=[big]",
         ]
+    );
+    assert!(batches.iter().all(|batch| identity(batch.batch()) == ["id"]));
+}
+
+#[tokio::test]
+async fn reads_a_table_without_a_primary_key_by_its_replica_identity_index() {
+    let f = Fixture::new(
+        "by_identity",
+        &[
+            "CREATE TABLE by_identity (label text, code int NOT NULL, part int NOT NULL)",
+            "CREATE UNIQUE INDEX by_identity_code ON by_identity (part, code)",
+            "ALTER TABLE by_identity REPLICA IDENTITY USING INDEX by_identity_code",
+            "INSERT INTO by_identity VALUES ('a', 1, 1), ('b', 2, 1)",
+        ],
+    )
+    .await;
+    f.publish(&["by_identity"]).await;
+    let chunks = f.plan("by_identity", 1).await;
+    let snapshot = f.snapshot("by_identity", 10).await;
+    let start = f.position().await;
+    f.execute("UPDATE by_identity SET code = 3 WHERE code = 1").await;
+    f.execute("UPDATE by_identity SET label = 'c' WHERE code = 2").await;
+    f.execute("DELETE FROM by_identity WHERE code = 2").await;
+    let stop = f.position().await;
+
+    let (changes, _) = f.read_all(f.options(&["by_identity"], start, stop)).await;
+
+    assert_eq!(chunks.len(), 2, "{chunks:?}");
+    assert!(chunks.iter().all(|chunk| chunk.key == ["part", "code"]), "{chunks:?}");
+    assert!(snapshot.iter().all(|batch| identity(batch.batch()) == ["code", "part"]));
+    assert!(changes.iter().all(|batch| identity(batch.batch()) == ["code", "part"]));
+    // a changed identity arrives as the old key: the old row is gone
+    let all: Vec<String> = changes
+        .iter()
+        .flat_map(|b| rows(b.batch(), &["code", "label", "_cdc_op"]))
+        .collect();
+    assert_eq!(
+        all,
+        [
+            "code=1 label=NULL _cdc_op=delete",
+            "code=3 label=a _cdc_op=update",
+            "code=2 label=c _cdc_op=update",
+            "code=2 label=NULL _cdc_op=delete",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn leaves_the_included_columns_of_a_covering_primary_key_out_of_the_row_identity() {
+    let f = Fixture::new(
+        "covering",
+        &[
+            "CREATE TABLE covering (id int, label text, PRIMARY KEY (id) INCLUDE (label))",
+            "INSERT INTO covering VALUES (1, 'a'), (2, 'b')",
+        ],
+    )
+    .await;
+    f.publish(&["covering"]).await;
+    let chunks = f.plan("covering", 1).await;
+    let snapshot = f.snapshot("covering", 10).await;
+    let start = f.position().await;
+    f.execute("UPDATE covering SET label = 'c' WHERE id = 1").await;
+    let stop = f.position().await;
+
+    let (changes, _) = f.read_all(f.options(&["covering"], start, stop)).await;
+
+    assert!(chunks.iter().all(|chunk| chunk.key == ["id"]), "{chunks:?}");
+    assert!(snapshot.iter().all(|batch| identity(batch.batch()) == ["id"]));
+    assert!(changes.iter().all(|batch| identity(batch.batch()) == ["id"]));
+}
+
+#[tokio::test]
+async fn fails_at_a_relation_message_that_flags_no_key_naming_where_to_read_from() {
+    let f = Fixture::new("unkeyed", &["CREATE TABLE unkeyed (id int PRIMARY KEY, label text)"]).await;
+    f.publish(&["unkeyed"]).await;
+    let start = f.position().await;
+    f.execute("ALTER TABLE unkeyed DROP CONSTRAINT unkeyed_pkey; INSERT INTO unkeyed VALUES (1, 'a')")
+        .await;
+    f.execute("ALTER TABLE unkeyed ADD PRIMARY KEY (id)").await;
+    let stop = f.position().await;
+
+    let err = f.read_err(f.options(&["unkeyed"], start, stop)).await;
+
+    assert!(
+        err.contains("public.unkeyed") && err.contains("flags no row identity column") && err.contains("new snapshot"),
+        "{err}"
     );
 }
 
@@ -171,6 +258,7 @@ async fn reads_a_replica_identity_index_on_the_primary_key() {
         .flat_map(|b| rows(b.batch(), &["id", "_cdc_op"]))
         .collect();
     assert_eq!(all, ["id=1 _cdc_op=delete", "id=2 _cdc_op=update"]);
+    assert!(batches.iter().all(|batch| identity(batch.batch()) == ["id"]));
 }
 
 #[tokio::test]

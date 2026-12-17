@@ -1,12 +1,13 @@
-//! Snapshots by primary key ranges, the same way for every source.
+//! Snapshots by row identity ranges, the same way for every source.
 //!
-//! A snapshot is split into chunks by ranges of the table's primary key. Planning steps through the key's index
+//! A snapshot is split into chunks by ranges of the table's row identity: its primary key, or the unique index its
+//! source uses in its place, its key for short. Planning steps through the key's index
 //! one chunk at a time, so each query reads at most one chunk's index entries, and each chunk is read later in
 //! its own short transaction: nothing is held on the source between queries. A chunk is a plain value; the caller
 //! reads chunks in any order, on any number of connections, keeps which are done, and merges rows on the primary
 //! key, where a change read after the snapshot wins.
 //!
-//! A source implements [`SnapshotSource`]: how to read a table's primary key, its partitions, and the key a chunk's
+//! A source implements [`SnapshotSource`]: how to read a table's key, its partitions, and the key a chunk's
 //! worth of rows further on. It reads a chunk itself, after [`check_chunk_key`].
 
 use std::future::Future;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BatchSize, Error, TableRef};
 
-/// A part of a table's snapshot: the rows whose primary key is in a range. A plain, serializable value: the
+/// A part of a table's snapshot: the rows whose row identity is in a range. A plain, serializable value: the
 /// caller reads chunks in any order, on any number of connections, and keeps which are done.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SnapshotChunk {
@@ -23,7 +24,7 @@ pub struct SnapshotChunk {
     /// the partition the chunk reads, as it was when the chunk was planned; `None` for a table that is not
     /// partitioned
     pub partition: Option<SnapshotPartition>,
-    /// the primary key's columns, in key order, as they were when the chunk was planned
+    /// the row identity's columns, in key order, as they were when the chunk was planned
     pub key: Vec<String>,
     /// the key columns' types as the source describes them (Spanner adds ` NOT NULL` and ` DESC`); bounds are read
     /// as values of them
@@ -54,7 +55,7 @@ pub struct SnapshotPlanOptions {
     pub chunk_rows: u64,
 }
 
-/// A column of a table's primary key.
+/// A column of a table's row identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyColumn {
     pub name: String,
@@ -66,7 +67,8 @@ pub struct KeyColumn {
 pub trait SnapshotSource {
     type Error: From<Error>;
 
-    /// The table's primary key columns, in key order; a table without one is [`Error::NoPrimaryKey`].
+    /// The table's row identity columns, in key order: its primary key, or the unique index its source uses in its
+    /// place. A table without one fails, naming what its source would accept.
     fn read_key(&mut self, table: &TableRef) -> impl Future<Output = Result<Vec<KeyColumn>, Self::Error>> + Send;
 
     /// The partitions that hold the table's rows, each read apart; none for a table that is not partitioned.
@@ -101,8 +103,9 @@ pub async fn plan_snapshot<S: SnapshotSource>(
     }
     let key = source.read_key(&options.table).await?;
     if key.is_empty() {
-        return Err(Error::NoPrimaryKey {
+        return Err(Error::NoRowIdentity {
             table: options.table.to_string(),
+            identity: "row identity columns".to_owned(),
         }
         .into());
     }
@@ -151,7 +154,7 @@ pub fn count_partitions(chunks: &[SnapshotChunk]) -> usize {
         .len()
 }
 
-/// A bound's values in text form, for a source whose primary key columns are never NULL: a NULL in a bound the
+/// A bound's values in text form, for a source whose row identity columns are never NULL: a NULL in a bound the
 /// caller passed is an error naming the column.
 pub fn require_key_values(
     table: &TableRef,
@@ -422,7 +425,7 @@ mod tests {
         let mut source = Keys::new(5);
         source.key.clear();
 
-        assert!(matches!(plan(&mut source, 2), Err(Error::NoPrimaryKey { .. })));
+        assert!(matches!(plan(&mut source, 2), Err(Error::NoRowIdentity { .. })));
     }
 
     #[test]

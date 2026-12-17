@@ -41,17 +41,18 @@ key absorbs.
 Each row's `_cdc_position` is the WAL LSN of its change (`UInt64`). Changes to one key hold row locks, so for
 one key this order matches commit order. `_cdc_commit_ts` is the transaction's commit time.
 
-An update that changes the primary key yields a delete of the old key, then the update. A delete yields the key
+An update that changes the row identity yields a delete of the old key, then the update. A delete yields the key
 with every other column NULL, so every data column is nullable. Under the default replica identity Postgres sends
 the old key only when the key changed. A table set to `REPLICA IDENTITY FULL` sends the whole old row with every
 update and no old key, so the reader compares the old and new primary key, read from the catalog when the
-table's Relation message arrives, and yields the delete when they differ. A replica identity index other than the
-primary key would carry another key than the one the caller merges on, and a key change outside it would send no
-old row at all, so a read fails on such a table, naming it and the index.
+table's Relation message arrives, and yields the delete when they differ. A table without a primary key is read by
+its replica identity index, which Postgres logs as the key of every update and delete. On a table with a primary
+key, an identity index on other columns would carry another key than the one the caller merges on, and a key
+change outside it would send no old row at all, so a read fails on such a table, naming it and the index.
 
 An unchanged TOAST value is NULL. The name of its column is listed in `_cdc_unchanged` (`List<Utf8>`, empty when
 the row has none), so the caller can leave the stored value in place. When the table logs full old rows, the old
-value fills the column instead. Under the default replica identity, an update that changes the primary key and
+value fills the column instead. Under the default replica identity, an update that changes the row identity and
 leaves a TOAST value alone carries the value nowhere: Postgres sends neither it nor the old row. The row lists
 the column like any other, and since no row is stored under the new key, the caller has no value to keep: it
 re-reads that row from the source, or sets `REPLICA IDENTITY FULL` on tables whose keys change. supabase/etl
@@ -77,7 +78,7 @@ because the server would silently skip the changes in between, and if the start 
 position, as after a failover to a primary that never wrote it, because the changes written until the server
 gets there would be skipped. It fails if the stop is past that position, because on an idle server the stream would
 never reach it and the read would never end; so every change a read returns was written before it started. It fails if a requested table is not in the publication, because its changes would
-never arrive. It fails if a requested table has no primary key, because its changes cannot be merged; a
+never arrive. It fails if a requested table has no row identity, because its changes cannot be merged; a
 table that logs full old rows is checked again at each of its Relation messages, as its key may have been dropped
 since. It fails if the publication publishes only part of what a snapshot reads: a column list or a row
 filter for a requested table, an operation it does not publish (`publish = 'insert, update'` drops deletes and

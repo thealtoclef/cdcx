@@ -5,7 +5,7 @@ use cdcx_core::{
 };
 use cdcx_spanner::{SnapshotOptions, SpannerSnapshot, plan_snapshot};
 
-use crate::fixture::{Fixture, rows, table_ref};
+use crate::fixture::{Fixture, STREAM_DDL, identity, rows, table_ref};
 
 fn ids(batches: &[cdcx_core::ChangeBatch<()>]) -> Vec<i64> {
     let mut ids: Vec<i64> = batches
@@ -114,6 +114,7 @@ async fn plans_chunks_of_a_composite_key_that_cover_every_row_once() {
     assert_eq!(chunks[1].start, Some(vec![Some("a".to_owned()), Some("5".to_owned())]));
     let expected: Vec<i64> = (1..=7).chain(101..=106).collect();
     assert_eq!(ids(&batches), expected);
+    assert!(batches.iter().all(|batch| identity(batch.batch()) == ["tenant", "id"]));
 }
 
 #[tokio::test]
@@ -203,6 +204,29 @@ async fn reads_a_chunk_on_data_boost() {
     }
 
     assert_eq!(ids(&batches), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn refuses_a_table_without_a_key_column_or_with_a_generated_one() {
+    let f = Fixture::new(&[
+        "CREATE TABLE single (v STRING(MAX)) PRIMARY KEY ()",
+        "CREATE TABLE sharded (id INT64 NOT NULL, shard INT64 AS (MOD(id, 4)) STORED) PRIMARY KEY (shard, id)",
+        STREAM_DDL,
+    ])
+    .await;
+    let position = f.position().await;
+
+    for (table, expected) in [("single", "PRIMARY KEY ()"), ("sharded", "shard")] {
+        let options = SnapshotPlanOptions {
+            table: table_ref(table),
+            chunk_rows: 10,
+        };
+        let plan = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
+        let read = f.read_err(f.options(&[table], position, position)).await;
+        for err in [plan, read] {
+            assert!(err.contains(table) && err.contains(expected), "{err}");
+        }
+    }
 }
 
 #[tokio::test]

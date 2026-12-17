@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use cdcx_core::TableRef;
 
-use crate::ddl::{ColumnChange, Ddl};
+use crate::ddl::{ColumnChange, Ddl, IdentityChange};
 use crate::table::Relation;
 use crate::types::MysqlType;
 
@@ -186,6 +186,11 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
     match change {
         ColumnChange::Add(name) => {
             let index = find(relation, name)?;
+            if relation.key.contains(&index) {
+                return Err(format!(
+                    "column {name} is part of the row identity, so the identity before it was added is unknown"
+                ));
+            }
             relation.columns.remove(index);
             relation.key = relation
                 .key
@@ -200,6 +205,13 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
         }
         ColumnChange::Change { from, to, moved } => {
             let index = find(relation, to)?;
+            // a column's nullability decides whether a unique index on it can identify a row
+            if !relation.primary_key {
+                return Err(format!(
+                    "column {to} was redefined in a table without a primary key, so which unique index identified \
+                     its rows before is unknown"
+                ));
+            }
             if *moved {
                 return Err(format!(
                     "column {to} was moved, so the order of the columns before is unknown"
@@ -221,10 +233,44 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
                 "column {name} was dropped, so where it stood before is unknown"
             ));
         }
+        ColumnChange::Identity(change) => undo_identity_change(relation, change)?,
         ColumnChange::Unknown(reason) => return Err(reason.clone()),
         ColumnChange::RenameTable(_) | ColumnChange::Other | ColumnChange::RowsBypassed { .. } => {}
     }
     Ok(())
+}
+
+/// Undoes a change of the indexes that may identify a row. A primary key outranks every unique index, so only a
+/// change of the primary key itself changes the identity of a table that has one; a unique index added to a table
+/// without one comes after the indexes it already had, so only adding the identity's own index changes it, while a
+/// dropped index may have been the identity.
+fn undo_identity_change(relation: &Relation, change: &IdentityChange) -> Result<(), String> {
+    match change {
+        IdentityChange::PrimaryKey => {
+            Err("the primary key was added or dropped, so the row identity before is unknown".to_owned())
+        }
+        IdentityChange::Unique(columns) => {
+            let identity: Vec<&str> = relation
+                .key
+                .iter()
+                .filter_map(|&index| relation.columns.get(index).map(|column| column.name.as_str()))
+                .collect();
+            match !relation.primary_key && identity == *columns {
+                true => Err(format!(
+                    "the unique index on ({}) identifies the table's rows, so the identity before it was added is \
+                     unknown",
+                    columns.join(", ")
+                )),
+                false => Ok(()),
+            }
+        }
+        IdentityChange::IndexDropped if relation.primary_key => Ok(()),
+        IdentityChange::IndexDropped => Err(
+            "an index was dropped from a table without a primary key, so which unique index identified its rows \
+             before is unknown"
+                .to_owned(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +297,7 @@ mod tests {
                 })
                 .collect(),
             key: vec![0],
+            primary_key: true,
         })
     }
 
@@ -442,6 +489,38 @@ mod tests {
         assert_eq!(before.columns[1].name, "title");
         assert_eq!(before.columns[1].redefined, Some(100));
         assert_eq!(before.columns[0].redefined, None);
+    }
+
+    #[test]
+    fn leaves_the_identity_before_a_change_of_it_unknown_and_keeps_a_primary_key_across_other_indexes() {
+        let unknown = |state: &TableState| matches!(state, TableState::Unknown { .. });
+        let keyed = relation("items", &["id", "code"]);
+        let mut unkeyed = (*relation("items", &["id", "code"])).clone();
+        unkeyed.key = vec![1];
+        unkeyed.primary_key = false;
+        let unkeyed = Arc::new(unkeyed);
+        let identity = |change| alter("items", vec![ColumnChange::Identity(change)]);
+        let at =
+            |relation: &Arc<Relation>, ddl: Ddl| unknown(TableHistory::new(Arc::clone(relation), &[(100, ddl)]).at(50));
+
+        assert!(at(&keyed, identity(IdentityChange::PrimaryKey)));
+        assert!(!at(&keyed, identity(IdentityChange::IndexDropped)));
+        assert!(!at(&keyed, identity(IdentityChange::Unique(vec!["id".into()]))));
+        assert!(at(&keyed, alter("items", vec![ColumnChange::Add("id".into())])));
+        assert!(at(&unkeyed, identity(IdentityChange::IndexDropped)));
+        assert!(at(&unkeyed, identity(IdentityChange::Unique(vec!["code".into()]))));
+        assert!(!at(&unkeyed, identity(IdentityChange::Unique(vec!["id".into()]))));
+        assert!(at(
+            &unkeyed,
+            alter(
+                "items",
+                vec![ColumnChange::Change {
+                    from: "id".into(),
+                    to: "id".into(),
+                    moved: false
+                }]
+            )
+        ));
     }
 
     #[test]

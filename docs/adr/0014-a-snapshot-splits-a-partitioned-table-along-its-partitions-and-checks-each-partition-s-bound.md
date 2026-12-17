@@ -1,6 +1,6 @@
 # A snapshot splits a partitioned table along its partitions and checks each partition's bound
 
-A partitioned table already splits its rows. Each partition holds its own index of the primary key, so a range of
+A partitioned table already splits its rows. Each partition holds its own index of the row identity, so a range of
 the key within one partition is one index range scan of one partition, where the same range over the whole table
 visits every partition's index. Postgres partitions are tables of their own (leaves, under nested partitioned
 tables); MySQL partitions are named parts of one table, read with `FROM t PARTITION (p)`, each holding its
@@ -24,7 +24,7 @@ a statement misses the rows it moved out, and no other chunk reads them: the sna
 ## Decision
 
 `plan_snapshot` asks the source for the table's partitions (`SnapshotSource::read_partitions`) and splits each
-apart by ranges of the primary key, the first chunk of each open at its start and the last open at its end. A table
+apart by ranges of the row identity, the first chunk of each open at its start and the last open at its end. A table
 that is not partitioned is one range. A chunk carries its partition as a `SnapshotPartition`: its name
 and its bound, the source's description of which rows it holds.
 

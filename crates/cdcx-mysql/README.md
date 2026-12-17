@@ -1,12 +1,19 @@
 # cdcx-mysql
 
-The MySQL source of cdcx: bounded reads of the binlog, by file position or GTID set, and primary key range
+The MySQL source of cdcx: bounded reads of the binlog, by file position or GTID set, and row identity range
 snapshots, as Arrow record batches. It supports the MySQL long-term support releases 8.4 and 9.7, the versions its
 tests run on; Innovation releases (26.7, 26.10, ...), older servers and MariaDB are not supported.
 
 A read needs MySQL's defaults: the binlog on, `binlog_format=ROW`, `binlog_row_image=FULL`, an empty
 `binlog_row_value_options`, and `gtid_mode=ON` for a read by GTID set. The user needs `REPLICATION SLAVE`,
 `REPLICATION CLIENT` and `SELECT` on the tables.
+
+A table's row identity, the columns a caller merges its rows on and a snapshot splits it by, is its primary key, a
+generated invisible one (`my_row_id`) included, or else the first unique index whose columns are all `NOT NULL`,
+whole and stored, without a prefix, an expression or a virtual generated column: the index InnoDB clusters a table
+without a primary key on, which the server lists in `SHOW INDEX` before any other. Each batch marks those columns
+with the Arrow field metadata `cdcx.identity` set to `true`. A table with neither is rejected, as its rows cannot be
+told apart.
 
 TLS is set in the connection URL: `require_ssl=true`, with `ssl_ca=<path to a PEM file>` for a server whose CA is
 not a public one (Cloud SQL, RDS), and `verify_ca` or `verify_identity` set to `false` to skip a check: a server
@@ -44,7 +51,7 @@ lost even so, or when the caller has to act.
 |---|---|---|
 | A change made with `SET sql_log_bin = 0` | Nothing | Take a new snapshot of the table |
 | A file position read on one server and passed to another, as after a failover | The other server's file of that name, if it has one, holds its own events, and a read from an event boundary in it succeeds | Read by GTID set on servers with GTIDs; take a new snapshot after a failover otherwise |
-| A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the primary key ordered by `_cdc_position` |
+| A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the row identity ordered by `_cdc_position` |
 
 ### Detected or flagged, but data is lost or altered
 
@@ -53,21 +60,22 @@ lost even so, or when the caller has to act.
 | `ALTER TABLE ... DROP PARTITION`, `TRUNCATE PARTITION`, `EXCHANGE PARTITION`, or a `DISCARD` or `IMPORT` of a partition's or the table's tablespace, on a requested table, or an `EXCHANGE PARTITION` with a requested table | The binlog holds the statement but no row: the rows leave (or enter) the table without a delete or insert. cdcx yields nothing for it, as Debezium does, since a partition's name tells a destination nothing about which rows it held, and logs a warning naming the table, the position and the operation | Take a new snapshot of the table after the statement |
 | A change, `LOAD DATA` included, made in a session with `binlog_format` set to `STATEMENT` or `MIXED` (a setting MySQL deprecates) | The binlog holds the SQL statement but no row, so its values are not there. cdcx yields nothing for it, as Debezium does, and logs one warning per read with the number of such statements and the first one's position; it cannot tell which table a statement changed, so the warning counts them on every table | Keep every session in `ROW` format; take a new snapshot of the tables such a session changed |
 | A column dropped or moved (`FIRST`, `AFTER`), an enum or set redefined, or a column redefined (`MODIFY`, `CHANGE`) as a type its earlier values do not read as (another kind of type, a narrower integer or one of other signedness, a decimal with fewer digits), with unread rows written before it | The read fails at the first such row, naming the DDL's position: the columns before it cannot be named | Take a new snapshot and read from the position it started at |
-| An XA transaction prepared and not yet committed or rolled back at a read's stop, of any table | The returned position covers it: by GTID set it leaves out the prepare's GTID, by file position it is where the prepare begins, so the next read receives it again and yields its rows at its commit. By file position the next read also reads again the transactions after the prepare; by GTID set the server's dump reads from the prepare's binlog file, and the read reads again, for their DDL, the transactions between the prepare and its start. A transaction left prepared holds the position there until someone decides it | Merge on the primary key; decide a transaction left prepared (`XA RECOVER`, then `XA COMMIT` or `XA ROLLBACK`) |
-| An `XA COMMIT` after a start read from the server while its transaction was prepared, as before a snapshot | The read finds the prepare in the binlog before its start and reads from there; by file position it reads again the transactions between them. If the binlog no longer holds the prepare, the read fails naming the XID. A prepare without a GTID fails a read by GTID set | Merge on the primary key; after the failure, take a new snapshot |
+| An XA transaction prepared and not yet committed or rolled back at a read's stop, of any table | The returned position covers it: by GTID set it leaves out the prepare's GTID, by file position it is where the prepare begins, so the next read receives it again and yields its rows at its commit. By file position the next read also reads again the transactions after the prepare; by GTID set the server's dump reads from the prepare's binlog file, and the read reads again, for their DDL, the transactions between the prepare and its start. A transaction left prepared holds the position there until someone decides it | Merge on the row identity; decide a transaction left prepared (`XA RECOVER`, then `XA COMMIT` or `XA ROLLBACK`) |
+| An `XA COMMIT` after a start read from the server while its transaction was prepared, as before a snapshot | The read finds the prepare in the binlog before its start and reads from there; by file position it reads again the transactions between them. If the binlog no longer holds the prepare, the read fails naming the XID. A prepare without a GTID fails a read by GTID set | Merge on the row identity; after the failure, take a new snapshot |
 | XA transactions whose held rows of the requested tables take more than `batch_bytes` in memory: the one being read, and those prepared and not yet decided | The read fails naming the XID that crossed it: rows are held until their transaction commits | Raise `batch_bytes` |
 | An `ALTER TABLE` the server accepts but cdcx cannot parse (none of the forms its tests cover), with unread rows of its table written before it | The read fails at the first such row, naming the statement; other tables read on | Take a new snapshot of the table and read from the position it started at |
+| The primary key added or dropped, or a column added to it, or on a table without a primary key, any index dropped, the identity's unique index added, or a column redefined, with unread rows of the table written before it | The read fails at the first such row, naming the DDL's position: the row identity before it cannot be told, and a row is never marked with the identity after it | Take a new snapshot and read from the position it started at |
 | A text column converted from another character set (latin1 to utf8mb4), with unread rows written before the conversion | The read fails at the first such row, naming the column and the character set: its bytes can be valid UTF-8 for another text | Take a new snapshot of the table and read from after the conversion |
 | A start GTID set holding transactions the server never executed, as after a failover to a replica that lagged behind the primary | The read fails naming the missing transactions: their changes exist only on the former primary | Take a new snapshot, or remove those transactions from the stored position to accept that their changes are lost |
 | A DDL statement written while a read loads the catalog | The read fails before it reads a row | Retry the read |
-| An online schema change (gh-ost, pt-online-schema-change) | The read follows the copy table through the swap: its rows before the swap are the requested table's, so its backfill arrives as inserts of rows that already exist | Merge on the primary key |
+| An online schema change (gh-ost, pt-online-schema-change) | The read follows the copy table through the swap: its rows before the swap are the requested table's, so its backfill arrives as inserts of rows that already exist | Merge on the row identity |
 | `REORGANIZE PARTITION`, `COALESCE PARTITION`, `ADD PARTITION PARTITIONS n` on a `HASH` or `KEY` table, `PARTITION BY` or `REMOVE PARTITIONING` after a snapshot of the table was planned | The chunks of each partition whose rows could have moved fail, naming the partition, and both bounds when it still exists with another bound; a partition added above the last `RANGE` partition, or to a `LIST` table, fails no chunk, as it moves no rows | Take a new snapshot of the table |
 | A requested table dropped after the read's start, under its name, including one dropped and created again during a snapshot | The read fails before it reads a row, naming the drop's position, since the destination holds the dropped table's rows. A table renamed away and then dropped, as an online schema change does, is not the requested table | Take a new snapshot and read from the position it started at |
 | A requested table dropped and not created again | The read fails, since no table has the name | Remove the table from the requested tables |
 | A zero date or datetime (`0000-00-00`), which `sql_mode` allows only when relaxed | The read fails naming the column, since Arrow has no such date | Fix the value at the source |
 | A string column in a character set other than utf8mb4, utf8mb3 or ascii, such as latin1 | The read fails naming the column | Convert the column to utf8mb4 |
 | A `datetime` | Read without a time zone, as MySQL stores it; a `timestamp` is read as a UTC instant | Interpret `datetime` in the application's zone |
-| A row that changed between two pages of one snapshot chunk | Each page is its own statement, so a chunk is not one consistent snapshot; the change arrives in the change read | Merge on the primary key, as for any change during a snapshot |
+| A row that changed between two pages of one snapshot chunk | Each page is its own statement, so a chunk is not one consistent snapshot; the change arrives in the change read | Merge on the row identity, as for any change during a snapshot |
 
 ### Not replicated at all
 

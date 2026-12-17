@@ -11,7 +11,7 @@ use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::types::{self, Type};
 use serde_json::{Map, Value as Json};
 
-use crate::catalog::{check_change_stream, check_dialect, read_columns};
+use crate::catalog::{check_change_stream, check_dialect, read_columns, read_key};
 use crate::lineage::{Lineage, Token, describe};
 use crate::record::{ChangeRecord, DataChange, RecordColumn, decode_change_record};
 use crate::session::{Connection, connect, read_current_time};
@@ -125,6 +125,7 @@ impl SpannerReader {
         check_change_stream(&client, &options.change_stream, &options.tables).await?;
         for table in &options.tables {
             read_columns(&client, table).await?;
+            read_key(&client, table).await?;
         }
         let current = read_current_time(&client).await?;
         if options.stop > current {
@@ -338,6 +339,11 @@ impl SpannerReader {
         let mut columns = change.column_types.clone();
         columns.sort_by_key(|column| column.ordinal_position);
         let relation = Relation {
+            key: columns
+                .iter()
+                .enumerate()
+                .filter_map(|(index, column)| column.is_primary_key.then_some(index))
+                .collect(),
             columns: columns
                 .into_iter()
                 .map(|column| {

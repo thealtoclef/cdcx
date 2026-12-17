@@ -8,13 +8,15 @@ use cdcx_core::{ChangeBatch, ChangeColumnsBuilder, Error as CoreError, Operation
 use crate::types::{Cell, MysqlType, build_array, row_size};
 use crate::{Error, Result};
 
-/// A table's columns, in the order the binlog writes them, and its primary key.
+/// A table's columns, in the order the binlog writes them, and its row identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Relation {
     pub(crate) table: TableRef,
     pub(crate) columns: Vec<RelationColumn>,
-    /// positions of the primary key's columns
+    /// positions of the row identity's columns: the primary key's, or the unique index's InnoDB clusters on
     pub(crate) key: Vec<usize>,
+    /// whether the row identity is the primary key, rather than a unique index the server uses in its place
+    pub(crate) primary_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +28,7 @@ pub(crate) struct RelationColumn {
 }
 
 impl Relation {
-    /// Whether an update moved the row to another primary key.
+    /// Whether an update moved the row to another row identity.
     pub(crate) fn changes_key(&self, old: &[Option<Cell>], new: &[Option<Cell>]) -> bool {
         self.key.iter().any(|&index| old.get(index) != new.get(index))
     }
@@ -113,6 +115,12 @@ impl TableBuffer {
             })
         })?;
         let changes = self.changes.finish(Arc::new(self.positions.finish()))?;
-        Ok(ChangeBatch::try_new(table, data, changes, position)?)
+        Ok(ChangeBatch::try_new(
+            table,
+            data,
+            changes,
+            &self.relation.key,
+            position,
+        )?)
     }
 }

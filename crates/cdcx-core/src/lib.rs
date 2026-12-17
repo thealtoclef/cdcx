@@ -7,7 +7,7 @@
 //! - [`batch`]: batch size limits, [`BatchStream`], which every read and snapshot implements, [`Failure`],
 //!   which keeps a failed read failed, and [`ReadTally`], which counts what a read yielded for its log.
 //! - [`relations`]: the tables a change stream announced, matched to the requested ones by the engine's table id.
-//! - [`snapshot`]: primary key range snapshots; a source answers three queries and the planning is shared.
+//! - [`snapshot`]: row identity range snapshots; a source answers three queries and the planning is shared.
 
 pub mod batch;
 pub mod change;
@@ -19,8 +19,8 @@ pub mod types;
 
 pub use batch::{BatchSize, BatchStream, Failure, MAX_BATCH_BYTES, ReadTally};
 pub use change::{
-    COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumns, ChangeColumnsBuilder, OPERATION_COLUMN, Operation,
-    POSITION_COLUMN, RESERVED_COLUMN_PREFIX, TableRef, UNCHANGED_COLUMN,
+    COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumns, ChangeColumnsBuilder, IDENTITY_METADATA, OPERATION_COLUMN,
+    Operation, POSITION_COLUMN, RESERVED_COLUMN_PREFIX, TableRef, UNCHANGED_COLUMN, identity_columns,
 };
 pub use error::{Error, Result};
 pub use position::Position;

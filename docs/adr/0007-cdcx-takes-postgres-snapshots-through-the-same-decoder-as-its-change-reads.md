@@ -33,7 +33,7 @@ whole table, and a failure starts it over. The engines that split a snapshot do 
 cdcx reads a Postgres table's snapshot itself, in two steps, and keeps its effect on the source to that of short
 reads.
 
-`plan_snapshot` splits a table into `SnapshotChunk` values by ranges of its primary key, `chunk_rows` rows each.
+`plan_snapshot` splits a table into `SnapshotChunk` values by ranges of its row identity, `chunk_rows` rows each.
 It steps through the key's index: `SELECT key FROM t WHERE (key) >= (start) ORDER BY key OFFSET chunk_rows
 LIMIT 1` gives the key the next chunk starts at, so each planning query reads at most `chunk_rows` index entries.
 A key with several columns is compared as a row, so chunks split within its leading column too. Bounds are the
@@ -41,7 +41,7 @@ key's values in Postgres text form, cast back to the column's type in the query.
 start and the last at its end, so keys added after planning are still read. A chunk is a plain, serializable
 value: the table, its key's columns and their types, and the bounds. The caller keeps the plan and which chunks are done, reads
 chunks in any order and on any number of connections, and after a failure reads the chunks not yet done. A table
-without a primary key is an error: a change read needs one for updates and deletes, and a merge needs one too.
+without a row identity is an error: a change read needs one for updates and deletes, and a merge needs one too.
 So is any relation that is not a table or a partitioned table. A partitioned table is split along its leaf
 partitions, each chunk reading one leaf, and its rows carry the table's name, as change reads with
 `publish_via_partition_root` do.
@@ -50,13 +50,13 @@ partitions, each chunk reading one leaf, and its rows carry the table's name, as
 settings, which also turn off parallel query, so a page uses one backend. Each page is a short read-only
 transaction that takes no lock of its own: only the share lock its `COPY` takes, as any read does, on the table
 alone (`FROM ONLY`), never on its inheritance children. It checks the table still has the OID it had when the read started, and fails if not: a table
-dropped and created again under the name holds other rows. It checks the table's primary key has the columns and
+dropped and created again under the name holds other rows. It checks the table's row identity has the columns and
 types the chunk was planned on, and fails if not: bounds cast to another type would sort differently, and chunks would overlap or leave gaps. It reads the
 table's columns, and their types again when they changed since the last page, so a column added mid-chunk is in
 the next batch. It runs `COPY (SELECT columns FROM t WHERE (key) > (last key read) AND (key) < (end) ORDER BY
 key LIMIT page_rows) TO STDOUT` in text format (`>= (start)` for the first page): the same type output functions
 pgoutput uses, and an index range scan that stops after the page. After the `COPY`, under the lock it holds until
-the page commits, it reads the table's OID, primary key and columns again, and fails the page if a DDL committed
+the page commits, it reads the table's OID, row identity and columns again, and fails the page if a DDL committed
 between the first read of the definition and the `COPY`, as its rows may not match the columns they were decoded
 with. It reads the whole page and commits before it
 returns the batch, so nothing is held while the caller works: no transaction, no snapshot, no lock. A page whose
@@ -77,7 +77,7 @@ same key sorts after it. `_cdc_unchanged` is empty.
 The snapshot is simple, not exact. The caller takes its start position before planning and reads changes from
 there. Each page sees its rows as of its own transaction, at or after that position, and every later change of
 those rows arrives as a change row. Changes in between arrive twice, once in a chunk and once as changes. The
-caller's merge on the primary key, ordered by `_cdc_position`, keeps the latest.
+caller's merge on the row identity, ordered by `_cdc_position`, keeps the latest.
 
 ## Consequences
 
@@ -91,9 +91,9 @@ caller's merge on the primary key, ordered by `_cdc_position`, keeps the latest.
   only as its change, as with rows moving between chunks.
 - Rows past `batch_bytes` in a page are read twice from the source, bounded by the next page's smaller size.
 - A large table is read in parallel, and a failure repeats one chunk only.
-- Planning walks the primary key's index once. Chunk reads are index range scans, slower per row than a sequential
+- Planning walks the row identity's index once. Chunk reads are index range scans, slower per row than a sequential
   scan of the heap.
-- Delivery stays at-least-once across the switch from snapshot to changes, and a merge on a primary key is required.
-- An update that changes a row's primary key can move it from an unread chunk into a read one. It then arrives only
+- Delivery stays at-least-once across the switch from snapshot to changes, and a merge on the row identity is required.
+- An update that changes a row's identity can move it from an unread chunk into a read one. It then arrives only
   as that update, and a TOAST value the update left unchanged is in neither; the row's `_cdc_unchanged`
   names the column.

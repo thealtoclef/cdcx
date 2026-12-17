@@ -15,6 +15,9 @@ pub const POSITION_COLUMN: &str = "_cdc_position";
 /// The columns whose value a change does not carry, because they kept their previous value: a Postgres TOAST value
 /// an update left alone. A caller keeps the row's previous value for them.
 pub const UNCHANGED_COLUMN: &str = "_cdc_unchanged";
+/// The field metadata key that marks a data column as part of the table's row identity, with the value `true`:
+/// the columns a caller merges the table's rows on.
+pub const IDENTITY_METADATA: &str = "cdcx.identity";
 
 const UTC: &str = "UTC";
 
@@ -172,6 +175,21 @@ impl ChangeColumns {
     }
 }
 
+/// The data columns a batch's schema marks as its row identity, in their order in the batch.
+pub fn identity_columns(schema: &Schema) -> Vec<&str> {
+    schema
+        .fields()
+        .iter()
+        .filter(|field| {
+            field
+                .metadata()
+                .get(IDENTITY_METADATA)
+                .is_some_and(|value| value == "true")
+        })
+        .map(|field| field.name().as_str())
+        .collect()
+}
+
 /// The changes of one table, as one Arrow record batch, and the position a read resumes from after it.
 #[derive(Debug, Clone)]
 pub struct ChangeBatch<P> {
@@ -181,8 +199,15 @@ pub struct ChangeBatch<P> {
 }
 
 impl<P> ChangeBatch<P> {
-    /// Appends the metadata columns after the data columns.
-    pub fn try_new(table: TableRef, data: RecordBatch, changes: ChangeColumns, position: P) -> Result<Self> {
+    /// Appends the metadata columns after the data columns, and marks the row identity's columns, `identity` as
+    /// positions among the data columns, in their field metadata.
+    pub fn try_new(
+        table: TableRef,
+        data: RecordBatch,
+        changes: ChangeColumns,
+        identity: &[usize],
+        position: P,
+    ) -> Result<Self> {
         if data.num_rows() != changes.len() {
             return Err(Error::RowCountMismatch {
                 context: format!("change batch of table {table}"),
@@ -202,7 +227,23 @@ impl<P> ChangeBatch<P> {
             });
         }
 
+        if identity.is_empty() {
+            return Err(Error::NoRowIdentity {
+                table: table.to_string(),
+                identity: "row identity columns".to_owned(),
+            });
+        }
         let mut fields: Vec<FieldRef> = schema.fields().iter().cloned().collect();
+        for &column in identity {
+            let field = fields.get_mut(column).ok_or_else(|| Error::IdentityColumnMissing {
+                table: table.to_string(),
+                column,
+                columns: schema.fields().len(),
+            })?;
+            let mut metadata = field.metadata().clone();
+            metadata.insert(IDENTITY_METADATA.to_owned(), "true".to_owned());
+            *field = Arc::new(field.as_ref().clone().with_metadata(metadata));
+        }
         let mut columns: Vec<ArrayRef> = data.columns().to_vec();
         for (field, column) in changes.into_fields_and_columns() {
             fields.push(field);

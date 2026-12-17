@@ -35,6 +35,7 @@ def test_reads_changes_as_pyarrow_batches_and_chains_positions(my: Mysql) -> Non
     assert batch.to_pydict()["name"] == ["a", "b", "c", "b"]
     assert position.startswith("file:")
     assert changes.position == stop
+    assert [field.name for field in batch.schema if (field.metadata or {}).get(b"cdcx.identity") == b"true"] == ["id"]
 
     my.sql("INSERT INTO py_basic VALUES (3, 'd')")
     later = mysql.current_position(connection=my.connection, kind="file")

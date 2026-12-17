@@ -4,7 +4,9 @@ use std::sync::Arc;
 use arrow_cast::cast;
 use arrow_cast::display::array_value_to_string;
 use arrow_schema::DataType;
-use cdcx_core::{BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef};
+use cdcx_core::{
+    BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef, identity_columns,
+};
 use cdcx_mysql::{
     MysqlPosition, MysqlReader, MysqlSnapshot, PositionKind, PositionOptions, ReadOptions, SnapshotOptions,
     current_position, plan_snapshot,
@@ -69,6 +71,12 @@ impl Fixture {
         rows.into_iter()
             .map(|(_, position, _, _, _, info)| (position, info))
             .collect()
+    }
+
+    /// The first column of each row a query returns, as text.
+    pub async fn query_column(&self, sql: &str) -> Vec<String> {
+        let mut conn = self.pool.get_conn().await.unwrap();
+        conn.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
     }
 
     pub async fn position(&self, kind: PositionKind) -> MysqlPosition {
@@ -181,6 +189,14 @@ fn without_zone(column: &ArrayRef) -> ArrayRef {
         DataType::Timestamp(unit, Some(_)) => cast(column, &DataType::Timestamp(*unit, None)).unwrap(),
         _ => Arc::clone(column),
     }
+}
+
+/// The columns a batch marks as its row identity.
+pub fn identity(batch: &RecordBatch) -> Vec<String> {
+    identity_columns(&batch.schema())
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The rows of every batch, in order.

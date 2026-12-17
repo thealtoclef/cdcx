@@ -13,7 +13,7 @@ class SnapshotPartition(TypedDict):
 
 
 class SnapshotChunk(TypedDict):
-    """A primary key range of a table's snapshot, within one partition of a partitioned table; the caller stores it
+    """A row identity range of a table's snapshot, within one partition of a partitioned table; the caller stores it
     as JSON and passes it back to read it.
 
     `table` may come back as a list, as JSON gives it.

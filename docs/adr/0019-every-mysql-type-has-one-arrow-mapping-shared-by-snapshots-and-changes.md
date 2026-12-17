@@ -49,13 +49,13 @@ Strings are read in utf8mb4, utf8mb3 and ascii; another character set fails nami
 (`0000-00-00`) fails naming the column, as no Arrow date holds it.
 
 A snapshot reads the binary protocol in a session with `time_zone='+00:00'`, so a `timestamp` arrives as the UTC
-instant the binlog's epoch seconds name. Chunks are planned by the core planner, walking the primary key's index
+instant the binlog's epoch seconds name. Chunks are planned by the core planner, walking the row identity's index
 (`ORDER BY key LIMIT 1 OFFSET n`), never by arithmetic on the key's values, since most keys are not evenly spread
 integers. A bound is written as a literal of its column's type: numbers bare, binary strings as hexadecimal,
 anything else quoted, with a composite key's comparison spelled out (`a > x OR (a = x AND b > y)`) so MySQL
 serves it from the index. A partitioned table is split along its partitions, each chunk reading
 one with `FROM t PARTITION (p)`. Each page is one statement, sized by the core's adaptive page sizing; before each
-page the reader checks the primary key and the chunk's partition and reads the columns again, so a column added mid-chunk, or a table rebuilt,
+page the reader checks the row identity and the chunk's partition and reads the columns again, so a column added mid-chunk, or a table rebuilt,
 is followed. Its rows' `_cdc_commit_ts` is the statement's start time, read in the statement itself
 (`NOW(6)`), as a Postgres snapshot row carries its page transaction's start.
 

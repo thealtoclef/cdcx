@@ -185,12 +185,8 @@ pub(crate) async fn check_publication(client: &Client, publication: &str, tables
     check_filters(client, publication, tables).await?;
     check_generated_columns(client, publication).await?;
     for table in tables {
-        // changes are merged on the primary key, whatever the replica identity logs
-        if read_primary_key(client, &Relation::Named(table)).await?.is_empty() {
-            return Err(Error::Core(CoreError::NoPrimaryKey {
-                table: table.to_string(),
-            }));
-        }
+        // changes are merged on the row identity, whatever the replica identity logs
+        read_identity(client, table, &Relation::Named(table)).await?;
         check_replica_identity(client, table, &Relation::Named(table)).await?;
     }
     Ok(())
@@ -274,12 +270,14 @@ async fn check_generated_columns(client: &Client, publication: &str) -> Result<(
     Ok(())
 }
 
-/// An update or a delete carries the old row's replica identity; a caller merges on the primary key, so an identity
-/// index must be the primary key's. A default or full identity carries it.
+/// An update or a delete carries the old row's replica identity; a caller merges on the row identity, the primary
+/// key of a table that has one, so an identity index of such a table must be the primary key's. A default or full
+/// identity carries it.
 pub(crate) async fn check_replica_identity(client: &Client, table: &TableRef, relation: &Relation<'_>) -> Result<()> {
     let query = format!(
         "SELECT x.relname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid \
-         WHERE i.indrelid = {} AND i.indisreplident AND NOT i.indisprimary",
+         WHERE i.indrelid = {0} AND i.indisreplident AND NOT i.indisprimary \
+         AND EXISTS (SELECT FROM pg_index p WHERE p.indrelid = {0} AND p.indisprimary)",
         relation.to_sql()
     );
     let indexes = read_rows(client, &query, |row| match row {
@@ -339,20 +337,38 @@ pub(crate) async fn read_table_oids(client: &Client, tables: &[TableRef]) -> Res
     Ok(oids)
 }
 
-/// A table's primary key columns, in key order, with each column's SQL type.
-pub(crate) async fn read_primary_key(client: &Client, relation: &Relation<'_>) -> Result<Vec<(String, String)>> {
+/// What a Postgres table without a row identity lacks, as the error for it names it.
+const IDENTITY: &str = "primary key, nor a replica identity index (REPLICA IDENTITY USING INDEX)";
+
+/// The row identity's columns, in key order, with each column's SQL type: the primary key's, or else the replica
+/// identity index's, which Postgres only accepts unique, not partial, not deferrable and on NOT NULL columns, and
+/// logs as the key of every update and delete. An index's `INCLUDE` columns are not part of its key.
+pub(crate) async fn read_identity(
+    client: &Client,
+    table: &TableRef,
+    relation: &Relation<'_>,
+) -> Result<Vec<(String, String)>> {
     let query = format!(
         "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_index i \
-         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) \
-         WHERE i.indrelid = {} AND i.indisprimary \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid \
+         AND a.attnum = ANY ((i.indkey::int2[])[0:i.indnkeyatts - 1]) \
+         WHERE i.indexrelid = (SELECT indexrelid FROM pg_index \
+         WHERE indrelid = {} AND (indisprimary OR indisreplident) ORDER BY indisprimary DESC LIMIT 1) \
          ORDER BY array_position(i.indkey::int2[], a.attnum)",
         relation.to_sql()
     );
-    read_rows(client, &query, |row| match row {
+    let key = read_rows(client, &query, |row| match row {
         [Some(name), Some(sql_type)] => Some((name.clone(), sql_type.clone())),
         _ => None,
     })
-    .await
+    .await?;
+    if key.is_empty() {
+        return Err(Error::Core(CoreError::NoRowIdentity {
+            table: table.to_string(),
+            identity: IDENTITY.to_owned(),
+        }));
+    }
+    Ok(key)
 }
 
 pub(crate) fn quote_table_name(table: &TableRef) -> String {
