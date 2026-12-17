@@ -11,8 +11,9 @@ use cdcx_core::{
 use cdcx_postgres::{
     Lsn, PostgresReader, PostgresSnapshot, ReadOptions, SnapshotOptions, current_position, plan_snapshot,
 };
+use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, ImageExt};
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 use tokio_postgres::{Client, NoTls};
 
@@ -58,6 +59,46 @@ impl Fixture {
             fixture.execute(statement).await;
         }
         fixture
+    }
+
+    /// A hot standby streaming this server's WAL, cloned from it with `pg_basebackup`, at its defaults otherwise.
+    pub async fn start_standby(&self) -> Standby {
+        let hba: String = self.client.query_one("SHOW hba_file", &[]).await.unwrap().get(0);
+        self.execute(&format!(
+            "COPY (SELECT 'host replication all all scram-sha-256') TO PROGRAM 'cat >> {hba}'; SELECT pg_reload_conf()"
+        ))
+        .await;
+        let primary = self._container.get_bridge_ip_address().await.unwrap();
+        let script = format!(
+            "pg_basebackup -h {primary} -U postgres -D /tmp/standby -R -X stream && chmod 700 /tmp/standby && \
+             exec postgres -D /tmp/standby -c fsync=off -c max_prepared_transactions=4"
+        );
+        let container = GenericImage::new("postgres", &postgres_tag())
+            .with_entrypoint("bash")
+            .with_exposed_port(5432.tcp())
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept read-only connections",
+            ))
+            .with_user("postgres")
+            .with_env_var("PGPASSWORD", "postgres")
+            .with_cmd(["-c".to_owned(), script])
+            .start()
+            .await
+            .expect("Docker must be running for the Postgres tests");
+        let port = container.get_host_port_ipv4(5432).await.unwrap();
+        let connection = format!("host=127.0.0.1 port={port} user=postgres password=postgres dbname=postgres");
+        let (client, task) = tokio_postgres::connect(&connection, NoTls).await.unwrap();
+        tokio::spawn(task);
+        // the test's own queries, whatever isolation the database defaults to
+        client
+            .batch_execute("SET default_transaction_isolation = 'read committed'")
+            .await
+            .unwrap();
+        Standby {
+            client,
+            connection,
+            _container: container,
+        }
     }
 
     pub async fn publish(&self, tables: &[&str]) {
@@ -195,6 +236,64 @@ impl Fixture {
             }
         }
     }
+}
+
+/// A hot standby of a fixture's server.
+pub struct Standby {
+    pub client: Client,
+    pub connection: String,
+    _container: ContainerAsync<GenericImage>,
+}
+
+impl Standby {
+    /// How far the standby replayed its primary's WAL.
+    pub async fn replayed(&self) -> Lsn {
+        let row = self
+            .client
+            .query_one("SELECT pg_last_wal_replay_lsn()::text", &[])
+            .await
+            .unwrap();
+        row.get::<_, String>(0).parse().unwrap()
+    }
+
+    /// Every row of a table, planned and read on the standby, each chunk of one row.
+    pub async fn snapshot(&self, table: &str) -> Vec<ChangeBatch<()>> {
+        let plan = SnapshotPlanOptions {
+            table: TableRef::new("public", table),
+            chunk_rows: 1,
+        };
+        let mut batches = Vec::new();
+        for chunk in plan_snapshot(&self.connection, &plan).await.unwrap() {
+            batches.extend(read_chunk_from(&self.connection, chunk).await);
+        }
+        batches
+    }
+
+    /// Waits until the standby replayed its primary's WAL up to `position`.
+    pub async fn wait_for(&self, position: Lsn) {
+        for _ in 0..200 {
+            if self.replayed().await >= position {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the standby did not replay up to {position}");
+    }
+}
+
+/// Every batch of one chunk read on the server at `connection`.
+pub async fn read_chunk_from(connection: &str, chunk: SnapshotChunk) -> Vec<ChangeBatch<()>> {
+    let options = SnapshotOptions {
+        chunk,
+        batch_rows: 1000,
+        batch_bytes: MAX_BATCH_BYTES,
+    };
+    let mut snapshot = PostgresSnapshot::start(connection, options).await.unwrap();
+    let mut batches = Vec::new();
+    while let Some(batch) = snapshot.next_batch().await.unwrap() {
+        batches.push(batch);
+    }
+    batches
 }
 
 pub async fn read_all_from(connection: &str, options: ReadOptions) -> (Vec<ChangeBatch<Lsn>>, Lsn) {

@@ -10,4 +10,5 @@ mod read;
 mod schema;
 mod snapshot;
 mod source;
+mod standby;
 mod tls;

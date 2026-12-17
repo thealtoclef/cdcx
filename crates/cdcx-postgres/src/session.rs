@@ -13,10 +13,12 @@ use crate::{Error, Result};
 use cdcx_core::Error as CoreError;
 
 /// Session settings that make text values and quoted literals independent of the server's, role's and caller's settings, and keep
-/// each query on one backend: no parallel query workers on the source.
+/// each query on one backend: no parallel query workers on the source. Each statement sees the commits before it, as
+/// a snapshot page's check of the table definition after its rows relies on, whatever isolation the server, the
+/// database or the role defaults to, and a hot standby runs no serializable transaction.
 const SESSION_OPTIONS: &str = "-c DateStyle=ISO -c TimeZone=UTC -c IntervalStyle=iso_8601 -c bytea_output=hex \
      -c extra_float_digits=3 -c lc_monetary=C -c standard_conforming_strings=on \
-     -c max_parallel_workers_per_gather=0";
+     -c max_parallel_workers_per_gather=0 -c default_transaction_isolation=read\\ committed";
 /// Names and kinds of the types that are not true arrays, for enums and opaque types, composites included.
 const TYPE_QUERY: &str = "SELECT t.oid::text, t.typname, t.typtype::text FROM pg_type t \
      WHERE NOT EXISTS (SELECT 1 FROM pg_type e WHERE e.oid = t.typelem AND e.typarray = t.oid)";
