@@ -8,7 +8,7 @@ import cdcx
 import pyarrow as pa
 import pytest
 from cdcx import spanner
-from conftest import SPANNER_STREAM, Spanner
+from conftest import SPANNER_STREAM, Spanner, assert_parallel_chunks_equal_one_serial_read
 
 
 def test_reads_changes_as_pyarrow_batches_and_chains_positions(sp: Spanner) -> None:
@@ -97,3 +97,19 @@ def test_fails_with_a_message_naming_the_change_stream(sp: Spanner) -> None:
             start=position,
             stop=position,
         )
+
+
+def test_chunks_read_in_parallel_threads_together_equal_one_serial_read(sp: Spanner) -> None:
+    sp.ddl("CREATE TABLE py_parallel (id INT64 NOT NULL, body STRING(20)) PRIMARY KEY (id)")
+    sp.dml(
+        "INSERT INTO py_parallel (id, body) SELECT i, CONCAT('row ', CAST(i AS STRING))"
+        " FROM UNNEST(GENERATE_ARRAY(1, 400)) AS i"
+    )
+    chunks = spanner.plan_snapshot(connection=sp.connection, table=("", "py_parallel"), chunk_rows=50)
+
+    assert len(chunks) == 8
+    assert_parallel_chunks_equal_one_serial_read(
+        chunks=chunks,
+        read_chunk=lambda chunk: spanner.snapshot(connection=sp.connection, chunk=chunk, batch_rows=20),
+        ids=range(1, 401),
+    )

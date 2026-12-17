@@ -11,7 +11,7 @@ import cdcx
 import pyarrow as pa
 import pytest
 from cdcx import postgres
-from conftest import Postgres
+from conftest import Postgres, assert_parallel_chunks_equal_one_serial_read
 
 
 def make_source(*, pg: Postgres, name: str) -> None:
@@ -348,3 +348,18 @@ def test_rejects_invalid_snapshot_arguments_and_a_missing_slot(pg: Postgres) -> 
         postgres.snapshot(connection=pg.connection, chunk=chunk, batch_bytes=0)
     with pytest.raises(cdcx.CdcxError, match="does not exist"):
         postgres.drop_slot(connection=pg.connection, slot="slot_py_never_made")
+
+
+def test_chunks_read_in_parallel_threads_together_equal_one_serial_read(pg: Postgres) -> None:
+    pg.sql(
+        "DROP TABLE IF EXISTS py_parallel; CREATE TABLE py_parallel (id int PRIMARY KEY, body text);"
+        " INSERT INTO py_parallel SELECT i, 'row ' || i FROM generate_series(1, 2000) i"
+    )
+    chunks = postgres.plan_snapshot(connection=pg.connection, table=("public", "py_parallel"), chunk_rows=250)
+
+    assert len(chunks) == 8
+    assert_parallel_chunks_equal_one_serial_read(
+        chunks=chunks,
+        read_chunk=lambda chunk: postgres.snapshot(connection=pg.connection, chunk=chunk, batch_rows=100),
+        ids=range(1, 2001),
+    )

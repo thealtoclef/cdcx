@@ -8,7 +8,7 @@ import cdcx
 import pyarrow as pa
 import pytest
 from cdcx import mysql
-from conftest import Mysql
+from conftest import Mysql, assert_parallel_chunks_equal_one_serial_read
 
 SERVER_ID = 4343
 
@@ -90,3 +90,19 @@ def test_raises_cdcx_error_naming_the_problem(my: Mysql) -> None:
     start = mysql.current_position(connection=my.connection, kind="file")
     with pytest.raises(cdcx.CdcxError, match="test.missing"):
         mysql.read(connection=my.connection, tables=[("test", "missing")], start=start, stop=start, server_id=SERVER_ID)
+
+
+def test_chunks_read_in_parallel_threads_together_equal_one_serial_read(my: Mysql) -> None:
+    my.sql("CREATE TABLE py_parallel (id int PRIMARY KEY, body varchar(20))")
+    my.sql(
+        "SET SESSION cte_max_recursion_depth = 2000; INSERT INTO py_parallel WITH RECURSIVE n (i) AS"
+        " (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT i, CONCAT('row ', i) FROM n"
+    )
+    chunks = mysql.plan_snapshot(connection=my.connection, table=("test", "py_parallel"), chunk_rows=250)
+
+    assert len(chunks) == 8
+    assert_parallel_chunks_equal_one_serial_read(
+        chunks=chunks,
+        read_chunk=lambda chunk: mysql.snapshot(connection=my.connection, chunk=chunk, batch_rows=100),
+        ids=range(1, 2001),
+    )

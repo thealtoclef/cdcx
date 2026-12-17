@@ -1,5 +1,5 @@
 """Integration fixtures: one Postgres, one MySQL and one Spanner emulator container per test session, started by
-testcontainers."""
+testcontainers, and the checks every source's tests share."""
 
 from __future__ import annotations
 
@@ -8,15 +8,34 @@ import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import pyarrow as pa
 import pytest
+from cdcx.postgres import SnapshotChunk
 from cdcx.spanner import SpannerEmulator
 from testcontainers.community.mysql import MySqlContainer
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
+
+
+def assert_parallel_chunks_equal_one_serial_read(
+    *, chunks: list[SnapshotChunk], read_chunk: Callable[[SnapshotChunk], Iterable[pa.RecordBatch]], ids: range
+) -> None:
+    """Reads the chunks one after another, then from 4 threads at once: the rows are the same, and are `ids`."""
+
+    def rows(chunk: SnapshotChunk) -> list[dict[str, Any]]:
+        return pa.Table.from_batches(list(read_chunk(chunk))).select(["id", "body"]).to_pylist()
+
+    serial = [row for chunk in chunks for row in rows(chunk)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        parallel = [row for chunk_rows in pool.map(rows, chunks) for row in chunk_rows]
+
+    assert sorted(parallel, key=lambda row: row["id"]) == sorted(serial, key=lambda row: row["id"])
+    assert sorted(row["id"] for row in parallel) == list(ids)
 
 
 class Postgres:
