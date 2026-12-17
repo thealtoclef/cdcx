@@ -9,6 +9,7 @@ mod session;
 mod snapshot;
 mod table;
 mod types;
+mod xa;
 
 pub use error::{Error, Result};
 pub use position::{BinlogFile, GtidSet, MysqlPosition, PositionKind};

@@ -19,7 +19,8 @@ use crate::session::{
     check_server, check_start_available, connect, disconnect, parse_opts, read_position, read_relations, read_status,
 };
 use crate::table::{Relation, TableBuffer};
-use crate::types::{Cell, MysqlType};
+use crate::types::{Cell, MysqlType, row_size};
+use crate::xa::read_xa_prepare;
 use crate::{Error, LOG_TARGET, Result};
 
 /// How long the binlog stream may stay silent before the read fails. A read ends at the end of the binlog, which
@@ -78,8 +79,8 @@ pub struct MysqlReader {
     /// whether the transaction began with a `BEGIN` or `XA START` query, which an XID event, a `COMMIT` or
     /// `ROLLBACK` query, or an XA prepare ends; a DDL statement is a transaction of its own, without either
     in_begin: bool,
-    /// inside an XA transaction, whose rows the binlog writes when it is prepared, not when it commits
-    in_xa: bool,
+    /// the rows of the XA transaction the read is in, held until its prepare event says whether it committed
+    xa: Option<XaRows>,
     buffers: BTreeMap<TableRef, Buffered>,
     buffered_rows: usize,
     buffered_bytes: usize,
@@ -103,6 +104,28 @@ struct Buffered {
     /// the position a read resumes from to read this buffer's first row again, and its commit count
     resume: (u64, MysqlPosition),
     rows: TableBuffer,
+}
+
+/// The rows of requested tables an XA transaction changed, held in binlog order until its prepare event.
+struct XaRows {
+    /// where the transaction's `XA START` is, to name it before its prepare event names its XID
+    started: String,
+    /// each requested table the transaction changed, with its columns then, in the order of its first row
+    tables: Vec<(TableRef, Arc<Relation>)>,
+    rows: Vec<HeldRow>,
+    /// the memory the held rows take, values and their bookkeeping
+    bytes: usize,
+    /// the first table of a transaction whose rows passed `batch_bytes`: it holds them no more, and fails at its
+    /// prepare event, as too large when it committed in one phase, as two-phase otherwise
+    overflowed: Option<TableRef>,
+}
+
+struct HeldRow {
+    /// the row's table, as an index into the transaction's tables
+    table: usize,
+    operation: Operation,
+    position: u64,
+    row: Vec<Option<Cell>>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +206,7 @@ impl MysqlReader {
             ddl_positions,
             table_ids: HashMap::new(),
             in_begin: false,
-            in_xa: false,
+            xa: None,
             buffers: BTreeMap::new(),
             buffered_rows: 0,
             buffered_bytes: 0,
@@ -263,7 +286,13 @@ impl MysqlReader {
                     self.in_begin = true;
                 } else if upper.starts_with("XA START") {
                     self.in_begin = true;
-                    self.in_xa = true;
+                    self.xa = Some(XaRows {
+                        started: self.begin_of(&header).to_string(),
+                        tables: Vec::new(),
+                        rows: Vec::new(),
+                        bytes: 0,
+                        overflowed: None,
+                    });
                 } else if upper.starts_with("XA END") {
                     // the transaction ends at its prepare event
                 } else if sql.eq_ignore_ascii_case("COMMIT") || sql.eq_ignore_ascii_case("ROLLBACK") {
@@ -304,9 +333,7 @@ impl MysqlReader {
                 self.map_table(&table_map, &begin, header.log_pos())?
             }
             EventData::RowsEvent(rows) => self.append_rows(header.log_pos(), &rows)?,
-            // an XA transaction that changed no requested table ends at its prepare; its commit or rollback is a
-            // statement of its own
-            EventData::XaPrepareLogEvent(_) => self.commit(header.log_pos()),
+            EventData::XaPrepareLogEvent(body) => self.prepare_xa(&header, &body)?,
             _ => {}
         }
         Ok(())
@@ -348,9 +375,59 @@ impl MysqlReader {
         }
     }
 
+    /// Ends an XA transaction at its prepare event. One that committed in one phase commits its rows here, as an
+    /// XID event would. A two-phase one is only prepared: a later statement decides it, maybe past the stop, so its
+    /// rows of a requested table fail the read, while one of other tables ends here, its decision a statement of
+    /// its own.
+    fn prepare_xa(&mut self, header: &BinlogEventHeader, body: &[u8]) -> Result<()> {
+        let prepare = read_xa_prepare(body).map_err(|message| self.protocol(header.log_pos(), message))?;
+        let xa = self
+            .xa
+            .take()
+            .ok_or_else(|| self.protocol(header.log_pos(), "an XA prepare event without its XA START".to_owned()))?;
+        let changed = xa
+            .overflowed
+            .clone()
+            .or_else(|| xa.tables.first().map(|(table, _)| table.clone()));
+        if let Some(table) = changed
+            && !prepare.one_phase
+        {
+            return Err(Error::XaTwoPhase {
+                table: table.to_string(),
+                xid: prepare.xid,
+                position: self.begin_of(header).to_string(),
+            });
+        }
+        if xa.overflowed.is_some() {
+            return Err(Error::XaTooLarge {
+                xid: prepare.xid,
+                position: xa.started,
+                batch_bytes: self.options.batch_bytes,
+            });
+        }
+        let commit_timestamp_nanos = self
+            .transaction
+            .as_ref()
+            .map(|transaction| transaction.commit_timestamp_nanos)
+            .ok_or_else(|| self.protocol(header.log_pos(), "an XA prepare event outside a transaction".to_owned()))?;
+        for held in xa.rows {
+            let (table, relation) = &xa.tables[held.table];
+            self.append(
+                table,
+                relation,
+                held.operation,
+                commit_timestamp_nanos,
+                held.position,
+                held.row,
+            )?;
+        }
+        self.commit(header.log_pos());
+        Ok(())
+    }
+
     fn commit(&mut self, log_pos: u32) {
         self.in_begin = false;
-        self.in_xa = false;
+        self.xa = None;
         let Some(transaction) = self.transaction.take() else {
             return;
         };
@@ -532,13 +609,6 @@ impl MysqlReader {
         else {
             return Ok(());
         };
-        // its rows are written at prepare, and whether it commits is decided by a later statement, maybe past the stop
-        if self.in_xa {
-            return Err(Error::XaTransaction {
-                table: table.to_string(),
-                position: self.at(log_pos),
-            });
-        }
         let transaction = self
             .transaction
             .clone()
@@ -571,6 +641,10 @@ impl MysqlReader {
                 }
                 (None, None) => {}
             }
+        }
+        if let Some(xa) = &mut self.xa {
+            hold_xa_rows(xa, &table, &relation, row_position, changes, self.options.batch_bytes);
+            return Ok(());
         }
         for (operation, row) in changes {
             self.append(
@@ -830,6 +904,42 @@ async fn open_stream(
         source,
     })?;
     Ok((stream, file))
+}
+
+/// Holds an XA transaction's rows until its prepare event. Past `batch_bytes`, which caps what a read holds as it
+/// caps a batch, the transaction drops them and holds no more: it cannot be read, whether it committed or not.
+fn hold_xa_rows(
+    xa: &mut XaRows,
+    table: &TableRef,
+    relation: &Arc<Relation>,
+    position: u64,
+    changes: Vec<(Operation, Vec<Option<Cell>>)>,
+    batch_bytes: usize,
+) {
+    if xa.overflowed.is_some() {
+        return;
+    }
+    let index = match xa.tables.iter().position(|(held, _)| held == table) {
+        Some(index) => index,
+        None => {
+            xa.tables.push((table.clone(), Arc::clone(relation)));
+            xa.tables.len() - 1
+        }
+    };
+    for (operation, row) in changes {
+        xa.bytes += size_of::<HeldRow>() + row.capacity() * size_of::<Option<Cell>>() + row_size(&row);
+        xa.rows.push(HeldRow {
+            table: index,
+            operation,
+            position,
+            row,
+        });
+    }
+    if xa.bytes > batch_bytes {
+        xa.overflowed = Some(table.clone());
+        xa.tables = Vec::new();
+        xa.rows = Vec::new();
+    }
 }
 
 /// Where a binlog file's first event begins, after its 4-byte magic number.

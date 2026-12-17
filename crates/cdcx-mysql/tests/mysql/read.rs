@@ -1,6 +1,8 @@
-use cdcx_mysql::{MysqlPosition, PositionKind};
+use cdcx_mysql::{BinlogFile, MysqlPosition, PositionKind};
 
 use crate::fixture::{Fixture, all};
+
+const GTID_ON: &[&str] = &["--gtid-mode=ON", "--enforce-gtid-consistency=ON"];
 
 #[tokio::test]
 async fn reads_inserts_updates_and_deletes_between_two_file_positions() {
@@ -95,7 +97,47 @@ async fn reads_only_the_requested_tables_in_batches_that_resume_where_they_end()
 }
 
 #[tokio::test]
-async fn reads_through_xa_transactions_of_other_tables_and_fails_on_one_of_a_requested_table() {
+async fn reads_one_phase_xa_transactions_of_a_requested_table_in_order_and_resumes_after_them() {
+    let f = Fixture::with_flags(GTID_ON, &["CREATE TABLE items (id int PRIMARY KEY, label text)"]).await;
+    for kind in [PositionKind::File, PositionKind::Gtid] {
+        f.execute("DELETE FROM items").await;
+        let start = f.position(kind).await;
+        f.execute("INSERT INTO items VALUES (1, 'a')").await;
+        let before = f.position(kind).await;
+        f.execute(
+            "XA START 'one'; INSERT INTO items VALUES (2, 'b'), (3, 'c'); UPDATE items SET label = 'd' WHERE id = 1; \
+             XA END 'one'; XA COMMIT 'one' ONE PHASE",
+        )
+        .await;
+        let middle = f.position(kind).await;
+        f.execute("INSERT INTO items VALUES (4, 'e')").await;
+        let stop = f.position(kind).await;
+        let mut options = f.options(&["items"], start, stop.clone());
+        options.batch_rows = 1;
+
+        let (batches, position) = f.read_all(options).await;
+        let positions: Vec<&MysqlPosition> = batches.iter().map(|batch| batch.position()).collect();
+
+        assert_eq!(
+            all(&batches, &["id", "label", "_cdc_op"]),
+            [
+                "id=1 label=a _cdc_op=insert",
+                "id=2 label=b _cdc_op=insert",
+                "id=3 label=c _cdc_op=insert",
+                "id=1 label=d _cdc_op=update",
+                "id=4 label=e _cdc_op=insert",
+            ],
+            "{kind:?}"
+        );
+        // a batch resumes from before the transaction it holds rows of, so the XA transaction is read again whole
+        assert_eq!(positions[1..4], [&before; 3], "{kind:?}");
+        assert_eq!(positions[4], &middle, "{kind:?}");
+        assert_eq!(position, stop, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn reads_through_xa_transactions_of_other_tables_and_fails_on_a_two_phase_one_of_a_requested_table() {
     let f = Fixture::new(&[
         "CREATE TABLE items (id int PRIMARY KEY)",
         "CREATE TABLE other (id int PRIMARY KEY)",
@@ -106,15 +148,85 @@ async fn reads_through_xa_transactions_of_other_tables_and_fails_on_one_of_a_req
         .await;
     f.execute("INSERT INTO items VALUES (1)").await;
     let middle = f.position(PositionKind::File).await;
-    f.execute("XA START 'two'; INSERT INTO items VALUES (2); XA END 'two'; XA PREPARE 'two'; XA ROLLBACK 'two'")
+    f.execute("XA START 'two'; INSERT INTO items VALUES (2); XA END 'two'; XA PREPARE 'two'; XA COMMIT 'two'")
         .await;
-    let stop = f.position(PositionKind::File).await;
+    let committed = f.position(PositionKind::File).await;
+    f.execute(
+        "XA START 'three'; INSERT INTO items VALUES (3); XA END 'three'; XA PREPARE 'three'; XA ROLLBACK 'three'",
+    )
+    .await;
+    let rolled_back = f.position(PositionKind::File).await;
 
-    let (batches, _) = f.read_all(f.options(&["items"], start.clone(), middle)).await;
-    let err = f.read_err(f.options(&["items"], start, stop)).await;
+    let (batches, _) = f.read_all(f.options(&["items"], start.clone(), middle.clone())).await;
+    let commit = f.read_err(f.options(&["items"], middle, committed.clone())).await;
+    let rollback = f.read_err(f.options(&["items"], committed, rolled_back)).await;
 
     assert_eq!(all(&batches, &["id"]), ["id=1"]);
-    assert!(err.contains("test.items") && err.contains("XA"), "{err}");
+    for err in [commit, rollback] {
+        assert!(err.contains("test.items") && err.contains("two-phase XA"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn fails_on_a_one_phase_xa_transaction_holding_more_than_batch_bytes_of_a_requested_table() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, label text)"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute(
+        "XA START 'big'; INSERT INTO items VALUES (1, REPEAT('x', 600)), (2, REPEAT('y', 600)); XA END 'big'; \
+         XA COMMIT 'big' ONE PHASE",
+    )
+    .await;
+    let stop = f.position(PositionKind::File).await;
+    let mut options = f.options(&["items"], start, stop);
+    options.batch_bytes = 1000;
+
+    let err = f.read_err(options).await;
+
+    assert!(err.contains("XA transaction") && err.contains("batch_bytes"), "{err}");
+}
+
+#[tokio::test]
+async fn fails_on_a_two_phase_xa_transaction_holding_more_than_batch_bytes_as_two_phase() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, label text)"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute(
+        "XA START 'big'; INSERT INTO items VALUES (1, REPEAT('x', 600)), (2, REPEAT('y', 600)); XA END 'big'; \
+         XA PREPARE 'big'; XA COMMIT 'big'",
+    )
+    .await;
+    let stop = f.position(PositionKind::File).await;
+    let mut options = f.options(&["items"], start, stop);
+    options.batch_bytes = 1000;
+
+    let err = f.read_err(options).await;
+
+    assert!(err.contains("two-phase XA") && !err.contains("batch_bytes"), "{err}");
+}
+
+#[tokio::test]
+async fn fails_on_an_xa_prepare_event_without_its_xa_start() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY)"]).await;
+    f.execute("XA START 'one'; INSERT INTO items VALUES (1); XA END 'one'; XA COMMIT 'one' ONE PHASE")
+        .await;
+    let stop = f.position(PositionKind::File).await;
+    let MysqlPosition::File(BinlogFile { file, .. }) = &stop else {
+        unreachable!()
+    };
+    let (offset, _) = f
+        .binlog_events(file)
+        .await
+        .into_iter()
+        .find(|(_, info)| info.starts_with("XA END"))
+        .unwrap();
+    // a start inside the transaction, as no position cdcx returns is
+    let start = MysqlPosition::File(BinlogFile {
+        file: file.clone(),
+        offset,
+    });
+
+    let err = f.read_err(f.options(&["items"], start, stop)).await;
+
+    assert!(err.contains("XA prepare event without its XA START"), "{err}");
 }
 
 #[tokio::test]

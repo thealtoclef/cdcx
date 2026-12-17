@@ -131,6 +131,11 @@ impl Cell {
     }
 }
 
+/// The bytes a row's values add to a batch.
+pub(crate) fn row_size(row: &[Option<Cell>]) -> usize {
+    row.iter().flatten().map(Cell::size).sum()
+}
+
 /// Why a column's type cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnsupportedType(pub(crate) String);

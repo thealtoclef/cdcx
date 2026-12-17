@@ -97,10 +97,26 @@ pub enum Error {
     TableDropped { table: String, position: String },
 
     #[error(
-        "Table {table} changed in an XA transaction at binlog position {position}; cdcx does not read XA \
-         transactions, whose rows the binlog writes when they are prepared and which commit or roll back later"
+        "Table {table} changed in two-phase XA transaction {xid}, prepared at binlog position {position}; cdcx \
+         does not read two-phase XA transactions, whose rows the binlog writes when they are prepared and which a \
+         later XA COMMIT or XA ROLLBACK decides"
     )]
-    XaTransaction { table: String, position: String },
+    XaTwoPhase {
+        table: String,
+        xid: String,
+        position: String,
+    },
+
+    #[error(
+        "XA transaction {xid}, started at binlog position {position}, holds more than batch_bytes ({batch_bytes}) \
+         of rows of the requested tables, which a read holds until the transaction's prepare event says it \
+         committed; raise batch_bytes"
+    )]
+    XaTooLarge {
+        xid: String,
+        position: String,
+        batch_bytes: usize,
+    },
 
     #[error("Snapshot bound {value} of key column {column} is not a value of the column's type")]
     InvalidBound { column: String, value: String },

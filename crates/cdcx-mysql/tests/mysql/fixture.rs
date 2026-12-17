@@ -61,6 +61,16 @@ impl Fixture {
         conn.query_drop(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
+    /// Each event of a binlog file, as its position and its `SHOW BINLOG EVENTS` description.
+    pub async fn binlog_events(&self, file: &str) -> Vec<(u64, String)> {
+        let mut conn = self.pool.get_conn().await.unwrap();
+        let rows: Vec<(String, u64, String, u32, u64, String)> =
+            conn.query(format!("SHOW BINLOG EVENTS IN '{file}'")).await.unwrap();
+        rows.into_iter()
+            .map(|(_, position, _, _, _, info)| (position, info))
+            .collect()
+    }
+
     pub async fn position(&self, kind: PositionKind) -> MysqlPosition {
         current_position(&self.connection, PositionOptions { kind })
             .await

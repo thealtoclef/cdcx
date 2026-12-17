@@ -5,7 +5,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::Schema;
 use cdcx_core::{ChangeBatch, ChangeColumnsBuilder, Error as CoreError, Operation, TableRef};
 
-use crate::types::{Cell, MysqlType, build_array};
+use crate::types::{Cell, MysqlType, build_array, row_size};
 use crate::{Error, Result};
 
 /// A table's columns, in the order the binlog writes them, and its primary key.
@@ -67,8 +67,8 @@ impl TableBuffer {
         position: u64,
         row: Vec<Option<Cell>>,
     ) {
+        self.bytes += row_size(&row);
         for (column, cell) in self.columns.iter_mut().zip(row) {
-            self.bytes += cell.as_ref().map_or(0, Cell::size);
             column.push(cell);
         }
         self.changes.append(operation, commit_timestamp_nanos);
