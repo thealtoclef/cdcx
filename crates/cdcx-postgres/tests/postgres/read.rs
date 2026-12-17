@@ -30,13 +30,13 @@ async fn reads_inserts_updates_and_deletes_with_default_replica_identity() {
     let batch = &batches[0];
     assert_eq!(batch.table(), &TableRef::new("public", "basic"));
     assert_eq!(
-        rows(batch.batch(), &["id", "name", "score", "_cdc_op"]),
+        rows(batch.batch(), &["id", "name", "score", "_cdc_op", "_cdc_unavailable"]),
         [
-            "id=1 name=a score=1.5 _cdc_op=insert",
-            "id=2 name=b score=NULL _cdc_op=insert",
-            "id=1 name=c score=1.5 _cdc_op=update",
-            // default replica identity: a delete carries only the key
-            "id=2 name=NULL score=NULL _cdc_op=delete",
+            "id=1 name=a score=1.5 _cdc_op=insert _cdc_unavailable=[]",
+            "id=2 name=b score=NULL _cdc_op=insert _cdc_unavailable=[]",
+            "id=1 name=c score=1.5 _cdc_op=update _cdc_unavailable=[]",
+            // default replica identity: a delete carries only the key, so its NULL score is no value
+            "id=2 name=NULL score=NULL _cdc_op=delete _cdc_unavailable=[name, score]",
         ]
     );
     let schema = batch.batch().schema();
@@ -112,8 +112,11 @@ async fn splits_a_key_change_into_a_delete_and_an_update() {
     let (batches, _) = f.read_all(f.options(&["rekey"], start, stop)).await;
 
     assert_eq!(
-        rows(batches[0].batch(), &["id", "name", "_cdc_op"]),
-        ["id=1 name=NULL _cdc_op=delete", "id=2 name=a _cdc_op=update"]
+        rows(batches[0].batch(), &["id", "name", "_cdc_op", "_cdc_unavailable"]),
+        [
+            "id=1 name=NULL _cdc_op=delete _cdc_unavailable=[name]",
+            "id=2 name=a _cdc_op=update _cdc_unavailable=[]"
+        ]
     );
 }
 
@@ -137,8 +140,8 @@ async fn marks_unchanged_toast_values_instead_of_nulling_them() {
 
     let batch = batches[0].batch();
     assert_eq!(
-        rows(batch, &["n", "_cdc_unchanged"]),
-        ["n=0 _cdc_unchanged=[]", "n=1 _cdc_unchanged=[big]"]
+        rows(batch, &["n", "_cdc_unavailable"]),
+        ["n=0 _cdc_unavailable=[]", "n=1 _cdc_unavailable=[big]"]
     );
     assert!(!batch.column_by_name("big").unwrap().is_null(0));
     assert!(batch.column_by_name("big").unwrap().is_null(1));
@@ -322,11 +325,11 @@ async fn yields_a_truncate_row_in_stream_order() {
     let (batches, _) = f.read_all(f.options(&["trunc"], start, stop)).await;
 
     assert_eq!(
-        rows(batches[0].batch(), &["id", "name", "_cdc_op"]),
+        rows(batches[0].batch(), &["id", "name", "_cdc_op", "_cdc_unavailable"]),
         [
-            "id=1 name=a _cdc_op=insert",
-            "id=NULL name=NULL _cdc_op=truncate",
-            "id=2 name=b _cdc_op=insert"
+            "id=1 name=a _cdc_op=insert _cdc_unavailable=[]",
+            "id=NULL name=NULL _cdc_op=truncate _cdc_unavailable=[id, name]",
+            "id=2 name=b _cdc_op=insert _cdc_unavailable=[]"
         ]
     );
 }

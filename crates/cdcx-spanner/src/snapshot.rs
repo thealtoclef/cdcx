@@ -16,7 +16,7 @@ use google_cloud_spanner::value::Value;
 
 use crate::catalog::{KeyType, key_text, parse_key_type, read_columns, read_key};
 use crate::session::{connect, query_rows, quote_identifier, unexpected};
-use crate::table::{Relation, RelationColumn, TableBuffer};
+use crate::table::{Relation, RelationColumn, Row, TableBuffer};
 use crate::types::{Cell, SpannerType};
 use crate::{Error, LOG_TARGET, Result, SpannerPosition};
 
@@ -489,7 +489,7 @@ impl SpannerSnapshot {
                 .collect::<Result<Vec<Option<Cell>>>>()?;
             buffer
                 .get_or_insert_with(|| TableBuffer::new(table.clone(), Arc::clone(relation)))
-                .append(Operation::Snapshot, read.read_at, SNAPSHOT_POSITION, cells);
+                .append(Operation::Snapshot, read.read_at, SNAPSHOT_POSITION, Row::whole(cells));
         }
     }
 

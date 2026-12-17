@@ -36,14 +36,14 @@ async fn reads_the_rows_of_a_table_in_batches_without_generated_or_dropped_colum
             "_cdc_op",
             "_cdc_commit_ts",
             "_cdc_position",
-            "_cdc_unchanged"
+            "_cdc_unavailable"
         ]
     );
     assert_eq!(
-        rows(batch, &["id", "label", OPERATION_COLUMN, "_cdc_unchanged"]),
+        rows(batch, &["id", "label", OPERATION_COLUMN, "_cdc_unavailable"]),
         [
-            "id=1 label=row 1 _cdc_op=snapshot _cdc_unchanged=[]",
-            "id=2 label=row 2 _cdc_op=snapshot _cdc_unchanged=[]"
+            "id=1 label=row 1 _cdc_op=snapshot _cdc_unavailable=[]",
+            "id=2 label=row 2 _cdc_op=snapshot _cdc_unavailable=[]"
         ]
     );
     let positions = batch

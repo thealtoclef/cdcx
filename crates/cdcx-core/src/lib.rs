@@ -20,7 +20,7 @@ pub mod types;
 pub use batch::{BatchSize, BatchStream, Failure, MAX_BATCH_BYTES, ReadTally};
 pub use change::{
     COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumns, ChangeColumnsBuilder, IDENTITY_METADATA, OPERATION_COLUMN,
-    Operation, POSITION_COLUMN, RESERVED_COLUMN_PREFIX, TableRef, UNCHANGED_COLUMN, identity_columns,
+    Operation, POSITION_COLUMN, RESERVED_COLUMN_PREFIX, TableRef, UNAVAILABLE_COLUMN, identity_columns,
 };
 pub use error::{Error, Result};
 pub use position::Position;

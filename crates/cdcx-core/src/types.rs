@@ -68,7 +68,8 @@ pub enum ColumnType {
 
 impl ColumnType {
     /// The field of a column of this type, tagged with Arrow's canonical extension type where one applies, on
-    /// nested fields too. Every field is nullable: a delete carries only the key.
+    /// nested fields too. Every field is nullable: a change may not carry every value, such as a delete that carries only
+    /// the key.
     pub fn field(&self, name: &str) -> Result<Field, ArrowError> {
         let mut field = Field::new(name, self.data_type()?, true);
         match self {

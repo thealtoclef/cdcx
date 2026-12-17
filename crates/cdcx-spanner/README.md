@@ -11,7 +11,9 @@ snapshot of either is rejected.
 
 A read needs a change stream that records whole rows: `value_capture_type` `NEW_ROW` or `NEW_ROW_AND_OLD_VALUES`,
 no `exclude_insert`, `exclude_update` or `exclude_delete`, `partition_mode` unset or
-`IMMUTABLE_KEY_RANGE`, and every requested table watched with all its columns.
+`IMMUTABLE_KEY_RANGE`, and every requested table watched with all its columns. A delete carries the deleted row's
+values under `NEW_ROW_AND_OLD_VALUES`; under `NEW_ROW` only its key, and the other columns are NULL and listed in
+`_cdc_unavailable`.
 The credentials need `spanner.databases.select`, and for snapshots `spanner.databases.beginReadOnlyTransaction` and
 `spanner.databases.partitionQuery`, on the database; the `roles/spanner.databaseReader` role holds all three.
 

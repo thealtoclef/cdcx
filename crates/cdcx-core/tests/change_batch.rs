@@ -7,7 +7,7 @@ use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray, Timesta
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use cdcx_core::{
     COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumnsBuilder, Error, IDENTITY_METADATA, OPERATION_COLUMN, Operation,
-    POSITION_COLUMN, TableRef, UNCHANGED_COLUMN, identity_columns,
+    POSITION_COLUMN, TableRef, UNAVAILABLE_COLUMN, identity_columns,
 };
 
 fn data_batch(ids: Vec<i32>) -> RecordBatch {
@@ -37,7 +37,7 @@ fn table_ref_displays_schema_and_name() {
 fn change_batch_appends_metadata_columns_after_data() {
     let mut changes = ChangeColumnsBuilder::new();
     changes.append(Operation::Insert, 1_000);
-    changes.mark_unchanged("big");
+    changes.mark_unavailable("big");
     changes.append(Operation::Update, 2_000);
     let changes = changes.finish(positions(vec![10, 20])).unwrap();
 
@@ -64,16 +64,16 @@ fn change_batch_appends_metadata_columns_after_data() {
             OPERATION_COLUMN,
             COMMIT_TIMESTAMP_COLUMN,
             POSITION_COLUMN,
-            UNCHANGED_COLUMN
+            UNAVAILABLE_COLUMN
         ]
     );
 
     let ops = batch.batch().column(1).as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(ops.value(0), "insert");
     assert_eq!(ops.value(1), "update");
-    let unchanged = batch.batch().column(4).as_list::<i32>();
-    assert_eq!(unchanged.value(0).len(), 0);
-    assert_eq!(unchanged.value(1).as_string::<i32>().value(0), "big");
+    let unavailable = batch.batch().column(4).as_list::<i32>();
+    assert_eq!(unavailable.value(0).len(), 0);
+    assert_eq!(unavailable.value(1).as_string::<i32>().value(0), "big");
 
     let commit = batch.batch().column(2);
     assert_eq!(

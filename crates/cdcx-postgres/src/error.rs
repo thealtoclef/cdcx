@@ -62,6 +62,13 @@ pub enum Error {
     RelationKey { table: String, column: String, lsn: String },
 
     #[error(
+        "Row identity column {column} of table {table} is NULL in a change at {lsn}: the change carries another key, \
+         as a partition whose replica identity differs from its partitioned table's logs; give every partition the \
+         table's replica identity, then take a new snapshot of the table and read its changes from after that position"
+    )]
+    IdentityNull { table: String, column: String, lsn: String },
+
+    #[error(
         "Relation message of table {table} at {lsn} flags no row identity column: the table had no primary key nor \
          replica identity index when its changes there were written; take a new snapshot of the table and read its \
          changes from after that position"

@@ -1,4 +1,4 @@
-# A Postgres read resumes from a commit LSN and marks unchanged TOAST values in a column
+# A Postgres read resumes from a commit LSN and lists the values a change does not carry in a column
 
 The Postgres reader reads a logical replication slot through pgoutput, on sources with the default
 `REPLICA IDENTITY DEFAULT`. Under that default an update carries no old row unless its key changed, a delete
@@ -12,8 +12,12 @@ supabase/etl turns a truncate into an event its destinations apply. Debezium ski
 - Position: the LSN of the last row read, or the end LSN of the last commit read, or the stop position.
 - When a read ends: at a commit LSN at or past stop, or when the server reports a WAL position at or past
   stop.
-- Unchanged TOAST values: NULL (indistinguishable from a real NULL), a re-read by key (a query the reader does
-  not own, and it breaks determinism), or NULL plus a list of the unchanged columns.
+- Values a change does not carry, an unchanged TOAST value or the columns besides the key of a delete: NULL
+  (indistinguishable from a real NULL), a re-read by key (a query the reader does not own, and it breaks
+  determinism), a placeholder value in the column, as Debezium writes (a typed column has no room for one), or
+  NULL plus a list of the columns.
+- A table that logs full old rows: its old rows yielded as sent, or cut down to what the default replica identity
+  sends.
 - Truncates: an error, silently skipped, or rows.
 
 ## Decision
@@ -41,18 +45,29 @@ key absorbs.
 Each row's `_cdc_position` is the WAL LSN of its change (`UInt64`). Changes to one key hold row locks, so for
 one key this order matches commit order. `_cdc_commit_ts` is the transaction's commit time.
 
-An update that changes the row identity yields a delete of the old key, then the update. A delete yields the key
-with every other column NULL, so every data column is nullable. Under the default replica identity Postgres sends
-the old key only when the key changed. A table set to `REPLICA IDENTITY FULL` sends the whole old row with every
+An update that changes the row identity yields a delete of the old key, then the update. A delete yields the old
+row as Postgres sends it: under a default or index replica identity its key, with every other column NULL and
+listed in `_cdc_unavailable`, so every data column is nullable; under `REPLICA IDENTITY FULL` the whole old row. A
+caller that keeps every change as a row, such as for soft deletes, takes the deleted values from a table that logs
+full rows, and otherwise tells an unsent value from a NULL one by the list. A full old row is not cut down to the
+key: the source already pays for it in WAL, and the list says which values a row lacks whatever the setting.
+
+A partitioned table published through its root sends each partition's old rows as that partition logs them. A
+partition that logs full rows under a root that does not sends the whole old row in place of the key, and it is
+yielded whole. A partition whose identity index differs from the root's key sends a key without the root's key
+columns, which are `NOT NULL`: a change whose row identity column is NULL fails the read, naming the column and
+the position, as its rows cannot be merged.
+
+Under the default replica identity Postgres sends the old key only when the key changed. A table set to `REPLICA IDENTITY FULL` sends the whole old row with every
 update and no old key, so the reader compares the old and new primary key, read from the catalog when the
 table's Relation message arrives, and yields the delete when they differ. A table without a primary key is read by
 its replica identity index, which Postgres logs as the key of every update and delete. On a table with a primary
 key, an identity index on other columns would carry another key than the one the caller merges on, and a key
 change outside it would send no old row at all, so a read fails on such a table, naming it and the index.
 
-An unchanged TOAST value is NULL. The name of its column is listed in `_cdc_unchanged` (`List<Utf8>`, empty when
-the row has none), so the caller can leave the stored value in place. When the table logs full old rows, the old
-value fills the column instead. Under the default replica identity, an update that changes the row identity and
+An unchanged TOAST value is NULL. The name of its column is listed in `_cdc_unavailable` (`List<Utf8>`, empty when
+the row carries every value), so the caller can leave the stored value in place. When the table logs full old
+rows, the old value fills the column instead. Under the default replica identity, an update that changes the row identity and
 leaves a TOAST value alone carries the value nowhere: Postgres sends neither it nor the old row. The row lists
 the column like any other, and since no row is stored under the new key, the caller has no value to keep: it
 re-reads that row from the source, or sets `REPLICA IDENTITY FULL` on tables whose keys change. supabase/etl
@@ -61,7 +76,7 @@ for every table; failing the read instead would stop the slot for good, since th
 differently.
 
 A truncate of a requested table becomes one row in that table's batch: `_cdc_op` is `truncate`, every data
-column is NULL, and the row keeps its place in the stream. The caller decides what a truncate means for the
+column is NULL and listed in `_cdc_unavailable`, and the row keeps its place in the stream. The caller decides what a truncate means for the
 destination: clear the table, or take a new snapshot.
 
 An error ends a read: rows buffered with the failing one are gone, so every later call fails too, and the caller
@@ -106,6 +121,6 @@ count compared on every read, which is a full scan.
 - A stored position chains reads without gaps, and an idle publication still lets the slot advance.
 - A read over a long transaction can repeat part of it on resume. Memory stays bounded by `batch_rows` and
   `batch_bytes`.
-- Callers fill unchanged TOAST columns from their own stored row, or re-read them by key, outside cdcx.
+- Callers fill unavailable columns from their own stored row, or re-read them by key, outside cdcx.
 - Callers must handle `truncate` rows. A caller that ignores them diverges from the source, but the read never
   stops.

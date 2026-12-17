@@ -15,17 +15,22 @@ async fn reads_inserts_updates_and_deletes_between_two_timestamps() {
         .await;
     f.execute(&["UPDATE items SET label = 'uno' WHERE id = 1"]).await;
     f.execute(&["DELETE FROM items WHERE id = 2"]).await;
+    f.execute(&["INSERT INTO items (id, label) VALUES (3, NULL)"]).await;
+    f.execute(&["DELETE FROM items WHERE id = 3"]).await;
     let stop = f.position().await;
 
     let (batches, position) = f.read_all(f.options(&["items"], start, stop)).await;
 
     assert_eq!(
-        all(&batches, &["_cdc_op", "id", "label"]),
+        all(&batches, &["_cdc_op", "id", "label", "_cdc_unavailable"]),
         [
-            "_cdc_op=insert id=1 label=one",
-            "_cdc_op=insert id=2 label=two",
-            "_cdc_op=update id=1 label=uno",
-            "_cdc_op=delete id=2 label=two",
+            "_cdc_op=insert id=1 label=one _cdc_unavailable=[]",
+            "_cdc_op=insert id=2 label=two _cdc_unavailable=[]",
+            "_cdc_op=update id=1 label=uno _cdc_unavailable=[]",
+            "_cdc_op=delete id=2 label=two _cdc_unavailable=[]",
+            "_cdc_op=insert id=3 label=NULL _cdc_unavailable=[]",
+            // the deleted row's NULL is a value the record holds
+            "_cdc_op=delete id=3 label=NULL _cdc_unavailable=[]",
         ]
     );
     assert!(batches.iter().all(|batch| identity(batch.batch()) == ["id"]));
@@ -47,8 +52,8 @@ async fn reads_a_delete_as_its_key_when_the_stream_records_no_old_values() {
     let (batches, _) = f.read_all(f.options(&["items"], start, stop)).await;
 
     assert_eq!(
-        all(&batches, &["_cdc_op", "id", "label"]),
-        ["_cdc_op=delete id=1 label=NULL"]
+        all(&batches, &["_cdc_op", "id", "label", "_cdc_unavailable"]),
+        ["_cdc_op=delete id=1 label=NULL _cdc_unavailable=[label]"]
     );
 }
 

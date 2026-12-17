@@ -15,8 +15,8 @@ use crate::catalog::{check_change_stream, check_dialect, read_columns, read_key}
 use crate::lineage::{Lineage, Token, describe};
 use crate::record::{ChangeRecord, DataChange, RecordColumn, decode_change_record};
 use crate::session::{Connection, connect, read_current_time};
-use crate::table::{Relation, RelationColumn, TableBuffer};
-use crate::types::{Cell, SpannerType};
+use crate::table::{Relation, RelationColumn, Row, TableBuffer};
+use crate::types::SpannerType;
 use crate::{Error, LOG_TARGET, Result, SpannerPosition};
 
 /// How often an idle partition sends a heartbeat, which tells the read that it holds no change up to then.
@@ -322,8 +322,8 @@ impl SpannerReader {
                 Operation::Delete => &row.old_values,
                 _ => &row.new_values,
             };
-            let cells = self.decode_row(&table, &relation, &change, operation, &row.keys, values)?;
-            self.append(&table, &relation, operation, commit_nanos, position, cells)?;
+            let row = self.decode_row(&table, &relation, &change, operation, &row.keys, values)?;
+            self.append(&table, &relation, operation, commit_nanos, position, row)?;
         }
         Ok(())
     }
@@ -388,7 +388,7 @@ impl SpannerReader {
         operation: Operation,
         keys: &Map<String, Json>,
         values: &Map<String, Json>,
-    ) -> Result<Vec<Option<Cell>>> {
+    ) -> Result<Row> {
         if let Some(name) = keys
             .keys()
             .chain(values.keys())
@@ -396,13 +396,18 @@ impl SpannerReader {
         {
             return Err(self.malformed(change, format!("a value of column {name}, which its column types lack")));
         }
-        relation
+        let mut unavailable = Vec::new();
+        let cells = relation
             .columns
             .iter()
             .map(|column| {
                 let value = match keys.get(&column.name).or_else(|| values.get(&column.name)) {
                     Some(value) => value,
-                    None if operation == Operation::Delete => return Ok(None),
+                    // a stream that records no old values sends only a delete's key
+                    None if operation == Operation::Delete => {
+                        unavailable.push(column.name.clone());
+                        return Ok(None);
+                    }
                     None => {
                         return Err(self.malformed(
                             change,
@@ -417,7 +422,8 @@ impl SpannerReader {
                     message,
                 })
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(Row { cells, unavailable })
     }
 
     fn append(
@@ -427,7 +433,7 @@ impl SpannerReader {
         operation: Operation,
         commit_nanos: i64,
         position: u64,
-        row: Vec<Option<Cell>>,
+        row: Row,
     ) -> Result<()> {
         // a changed table definition starts a new batch with the new schema
         if self

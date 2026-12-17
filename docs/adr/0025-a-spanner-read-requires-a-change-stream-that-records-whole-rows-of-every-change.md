@@ -20,8 +20,8 @@ its `partition_mode` (when set) must be `IMMUTABLE_KEY_RANGE`, whose partitions 
 fails the read), and it must watch every requested table with all its
 columns (`FOR ALL`, or the table without a column list). The database must use the GoogleSQL dialect. A delete holds
 its key; with `NEW_ROW_AND_OLD_VALUES` it holds the deleted row's other columns too, and with `NEW_ROW` they are
-NULL. Filling missing columns from the table would read the table for every update, and read it at a later time than
-the change.
+NULL and listed in `_cdc_unavailable`. Filling missing columns from the table would read the table for every
+update, and read it at a later time than the change.
 
 ## Consequences
 

@@ -20,7 +20,7 @@ use super::session::{
     disconnect, parse_config, query_lsn, quote_identifier, quote_literal, read_identity, read_table_oids,
     read_type_catalog, simple_query,
 };
-use super::table::{Relation, RowChange, TableBuffer};
+use super::table::{Relation, RowChange, TableBuffer, Tuple};
 use super::types::TypeCatalog;
 use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Failure, Operation, ReadTally, RelationMap, TableRef};
 
@@ -445,7 +445,7 @@ impl PostgresReader {
                     insert.rel_id(),
                     lsn,
                     Operation::Insert,
-                    insert.tuple().tuple_data(),
+                    Tuple::Row(insert.tuple().tuple_data()),
                     None,
                 )?;
             }
@@ -454,12 +454,12 @@ impl PostgresReader {
                 // a changed key arrives as the old key, or as the old row when the table logs full rows: the old
                 // row is gone
                 let moved = match (update.key_tuple(), old) {
-                    (Some(key), _) => Some(key.tuple_data()),
+                    (Some(key), _) => Some(Tuple::Key(key.tuple_data())),
                     (None, Some(old)) => self
                         .relations
                         .get(u64::from(update.rel_id()), Lsn::from(lsn))?
                         .filter(|relation| relation.changes_key(old, update.new_tuple().tuple_data()))
-                        .map(|_| old),
+                        .map(|_| Tuple::Row(old)),
                     (None, None) => None,
                 };
                 if let Some(moved) = moved {
@@ -469,19 +469,22 @@ impl PostgresReader {
                     update.rel_id(),
                     lsn,
                     Operation::Update,
-                    update.new_tuple().tuple_data(),
+                    Tuple::Row(update.new_tuple().tuple_data()),
                     old,
                 )?;
             }
             LogicalReplicationMessage::Delete(delete) => {
-                let tuple = delete
-                    .key_tuple()
-                    .or(delete.old_tuple())
-                    .ok_or_else(|| Error::Protocol {
-                        lsn: Lsn::from(lsn).to_string(),
-                        message: "delete without key or old row".to_owned(),
-                    })?;
-                self.append(delete.rel_id(), lsn, Operation::Delete, tuple.tuple_data(), None)?;
+                let tuple = match (delete.key_tuple(), delete.old_tuple()) {
+                    (Some(key), _) => Tuple::Key(key.tuple_data()),
+                    (None, Some(old)) => Tuple::Row(old.tuple_data()),
+                    (None, None) => {
+                        return Err(Error::Protocol {
+                            lsn: Lsn::from(lsn).to_string(),
+                            message: "delete without key or old row".to_owned(),
+                        });
+                    }
+                };
+                self.append(delete.rel_id(), lsn, Operation::Delete, tuple, None)?;
             }
             LogicalReplicationMessage::Truncate(truncate) => {
                 for rel_id in truncate.rel_ids() {
@@ -490,7 +493,7 @@ impl PostgresReader {
                     };
                     tracing::info!(target: LOG_TARGET, table = %relation.table, lsn = %Lsn::from(lsn), "Read a truncate");
                     let nulls: Vec<TupleData> = (0..relation.column_count()).map(|_| TupleData::Null).collect();
-                    self.append(*rel_id, lsn, Operation::Truncate, &nulls, None)?;
+                    self.append(*rel_id, lsn, Operation::Truncate, Tuple::Row(&nulls), None)?;
                 }
             }
             LogicalReplicationMessage::Type(body) => {
@@ -519,7 +522,7 @@ impl PostgresReader {
         rel_id: u32,
         lsn: u64,
         operation: Operation,
-        tuple: &[TupleData],
+        tuple: Tuple<'_>,
         old_tuple: Option<&[TupleData]>,
     ) -> Result<()> {
         let Some(relation) = self.relations.get(u64::from(rel_id), Lsn::from(lsn))? else {

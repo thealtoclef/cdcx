@@ -22,6 +22,22 @@ pub(crate) struct RelationColumn {
     pub(crate) spanner_type: SpannerType,
 }
 
+/// A row's values in table order, with the names of the columns whose value the change does not carry.
+pub(crate) struct Row {
+    pub(crate) cells: Vec<Option<Cell>>,
+    pub(crate) unavailable: Vec<String>,
+}
+
+impl Row {
+    /// A row that carries every value.
+    pub(crate) fn whole(cells: Vec<Option<Cell>>) -> Self {
+        Self {
+            cells,
+            unavailable: Vec::new(),
+        }
+    }
+}
+
 /// The rows of one table, buffered until they make a batch.
 pub(crate) struct TableBuffer {
     table: TableRef,
@@ -50,16 +66,13 @@ impl TableBuffer {
     }
 
     /// Appends a row; `position` orders the changes of a key: the commit timestamp in nanoseconds.
-    pub(crate) fn append(
-        &mut self,
-        operation: Operation,
-        commit_timestamp_nanos: i64,
-        position: u64,
-        row: Vec<Option<Cell>>,
-    ) {
-        for (column, cell) in self.columns.iter_mut().zip(row) {
+    pub(crate) fn append(&mut self, operation: Operation, commit_timestamp_nanos: i64, position: u64, row: Row) {
+        for (column, cell) in self.columns.iter_mut().zip(row.cells) {
             self.bytes += cell.as_ref().map_or(0, Cell::size);
             column.push(cell);
+        }
+        for column in &row.unavailable {
+            self.changes.mark_unavailable(column);
         }
         self.changes.append(operation, commit_timestamp_nanos);
         self.positions.append_value(position);

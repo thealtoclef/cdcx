@@ -163,10 +163,21 @@ pub(crate) struct TableBuffer {
     bytes: usize,
 }
 
+/// A row's values as the stream sends them.
+#[derive(Clone, Copy)]
+pub(crate) enum Tuple<'a> {
+    /// a whole row
+    Row(&'a [TupleData]),
+    /// the old row identity of an update or a delete under a default or index replica identity: a NULL beside the
+    /// key is a value the change does not carry, while a partition that logs full rows under its root sends the
+    /// rest of the old row too
+    Key(&'a [TupleData]),
+}
+
 /// A row change as it arrives in the stream.
 pub(crate) struct RowChange<'a> {
     pub(crate) operation: Operation,
-    pub(crate) tuple: &'a [TupleData],
+    pub(crate) tuple: Tuple<'a>,
     /// the old row, when the table logs full rows, to fill unchanged TOAST values from
     pub(crate) old_tuple: Option<&'a [TupleData]>,
     pub(crate) commit_timestamp_nanos: i64,
@@ -204,20 +215,49 @@ impl TableBuffer {
             lsn: Lsn::from(change.lsn).to_string(),
             message,
         };
-        if change.tuple.len() != columns.len() {
+        let (tuple, key_only) = match change.tuple {
+            Tuple::Row(tuple) => (tuple, false),
+            Tuple::Key(tuple) => (tuple, true),
+        };
+        if tuple.len() != columns.len() {
             return Err(protocol(format!(
                 "row of table {} has {} values for {} columns",
                 self.relation.table,
-                change.tuple.len(),
+                tuple.len(),
                 columns.len()
             )));
         }
-        for (index, (column, value)) in columns.iter().zip(change.tuple).enumerate() {
+        // a truncate's row carries no data
+        let truncate = change.operation == Operation::Truncate;
+        // a row identity column is NOT NULL, so a NULL one is another key, as a partition whose replica identity
+        // differs from its root's logs under the root
+        if !truncate
+            && let Some(&index) = self
+                .relation
+                .key
+                .iter()
+                .find(|&&index| matches!(tuple.get(index), Some(TupleData::Null)))
+        {
+            return Err(Error::IdentityNull {
+                table: self.relation.table.to_string(),
+                column: columns[index].name.clone(),
+                lsn: Lsn::from(change.lsn).to_string(),
+            });
+        }
+        for (index, (column, value)) in columns.iter().zip(tuple).enumerate() {
             let value = match value {
+                _ if truncate => {
+                    self.changes.mark_unavailable(&column.name);
+                    &TupleData::Null
+                }
+                TupleData::Null if key_only => {
+                    self.changes.mark_unavailable(&column.name);
+                    &TupleData::Null
+                }
                 TupleData::UnchangedToast => match change.old_tuple.and_then(|old| old.get(index)) {
-                    Some(old @ TupleData::Text(_)) => old,
+                    Some(old @ TupleData::Text(_)) if false => old,
                     _ => {
-                        self.changes.mark_unchanged(&column.name);
+                        self.changes.mark_unavailable(&column.name);
                         &TupleData::Null
                     }
                 },
@@ -297,7 +337,7 @@ impl TableBuffer {
                     source,
                 })
             })?;
-            // every column is nullable: a delete carries only the key
+            // every column is nullable: a change may not carry a value, such as a delete that carries only the key
             let field = column.column_type.column_type().field(&column.name).map_err(|source| {
                 Error::Core(CoreError::Arrow {
                     context: format!("typing column {} of table {table}", column.name),

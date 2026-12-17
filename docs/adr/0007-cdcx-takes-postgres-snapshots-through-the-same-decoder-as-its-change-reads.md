@@ -72,7 +72,7 @@ not dropped and not generated. Their types come from the same type catalog as ch
 
 A snapshot batch has the same columns as a change batch of the table. Every row has `_cdc_op = "snapshot"`.
 `_cdc_commit_ts` is the start time of the page's transaction. `_cdc_position` is 0, so any change row for the
-same key sorts after it. `_cdc_unchanged` is empty.
+same key sorts after it. `_cdc_unavailable` is empty.
 
 The snapshot is simple, not exact. The caller takes its start position before planning and reads changes from
 there. Each page sees its rows as of its own transaction, at or after that position, and every later change of
@@ -95,5 +95,5 @@ caller's merge on the row identity, ordered by `_cdc_position`, keeps the latest
   scan of the heap.
 - Delivery stays at-least-once across the switch from snapshot to changes, and a merge on the row identity is required.
 - An update that changes a row's identity can move it from an unread chunk into a read one. It then arrives only
-  as that update, and a TOAST value the update left unchanged is in neither; the row's `_cdc_unchanged`
+  as that update, and a TOAST value the update left unchanged is in neither; the row's `_cdc_unavailable`
   names the column.

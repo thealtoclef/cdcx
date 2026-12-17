@@ -12,9 +12,11 @@ pub const RESERVED_COLUMN_PREFIX: &str = "_cdc_";
 pub const OPERATION_COLUMN: &str = "_cdc_op";
 pub const COMMIT_TIMESTAMP_COLUMN: &str = "_cdc_commit_ts";
 pub const POSITION_COLUMN: &str = "_cdc_position";
-/// The columns whose value a change does not carry, because they kept their previous value: a Postgres TOAST value
-/// an update left alone. A caller keeps the row's previous value for them.
-pub const UNCHANGED_COLUMN: &str = "_cdc_unchanged";
+/// The columns whose value a change does not carry, NULL in its row: a value its source did not send, such as a
+/// Postgres TOAST value an update left alone, or a column besides the key of a delete that carries only the key.
+/// A truncate's row carries no data, so it lists every column. A NULL value of a column not listed is a NULL the row
+/// holds.
+pub const UNAVAILABLE_COLUMN: &str = "_cdc_unavailable";
 /// The field metadata key that marks a data column as part of the table's row identity, with the value `true`:
 /// the columns a caller merges the table's rows on.
 pub const IDENTITY_METADATA: &str = "cdcx.identity";
@@ -72,12 +74,12 @@ impl fmt::Display for TableRef {
     }
 }
 
-/// Accumulates the per-row operation, commit timestamp and unchanged columns of a batch.
+/// Accumulates the per-row operation, commit timestamp and unavailable columns of a batch.
 #[derive(Debug, Default)]
 pub struct ChangeColumnsBuilder {
     operations: StringBuilder,
     commit_timestamps: TimestampNanosecondBuilder,
-    unchanged: ListBuilder<StringBuilder>,
+    unavailable: ListBuilder<StringBuilder>,
 }
 
 impl ChangeColumnsBuilder {
@@ -86,8 +88,8 @@ impl ChangeColumnsBuilder {
     }
 
     /// Marks a column of the row being appended as one the change does not carry; `append` ends the row.
-    pub fn mark_unchanged(&mut self, column: &str) {
-        self.unchanged.values().append_value(column);
+    pub fn mark_unavailable(&mut self, column: &str) {
+        self.unavailable.values().append_value(column);
     }
 
     /// Appends one row. The commit timestamp is in nanoseconds since the Unix epoch, because Spanner
@@ -95,7 +97,7 @@ impl ChangeColumnsBuilder {
     pub fn append(&mut self, operation: Operation, commit_timestamp_nanos: i64) {
         self.operations.append_value(operation.as_str());
         self.commit_timestamps.append_value(commit_timestamp_nanos);
-        self.unchanged.append(true);
+        self.unavailable.append(true);
     }
 
     pub fn len(&self) -> usize {
@@ -121,18 +123,18 @@ impl ChangeColumnsBuilder {
             operations: Arc::new(self.operations.finish()),
             commit_timestamps: Arc::new(commit_timestamps),
             positions,
-            unchanged: Arc::new(self.unchanged.finish()),
+            unavailable: Arc::new(self.unavailable.finish()),
         })
     }
 }
 
-/// The metadata columns of a batch: operation, commit timestamp, position and unchanged columns of each row.
+/// The metadata columns of a batch: operation, commit timestamp, position and unavailable columns of each row.
 #[derive(Debug, Clone)]
 pub struct ChangeColumns {
     operations: ArrayRef,
     commit_timestamps: ArrayRef,
     positions: ArrayRef,
-    unchanged: ArrayRef,
+    unavailable: ArrayRef,
 }
 
 impl ChangeColumns {
@@ -165,11 +167,11 @@ impl ChangeColumns {
             ),
             (
                 Arc::new(Field::new(
-                    UNCHANGED_COLUMN,
+                    UNAVAILABLE_COLUMN,
                     DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
                     false,
                 )),
-                self.unchanged,
+                self.unavailable,
             ),
         ]
     }

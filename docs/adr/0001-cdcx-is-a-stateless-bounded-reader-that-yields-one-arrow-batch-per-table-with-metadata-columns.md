@@ -31,9 +31,12 @@ columns:
 - `_cdc_commit_ts` (`Timestamp(Nanosecond, "UTC")`, not null): the commit time of the row's transaction.
   Nanoseconds, because Spanner commit timestamps carry nanoseconds.
 - `_cdc_position` (not null): the row's position in the stream. Each engine chooses its Arrow type.
-- `_cdc_unchanged` (`List<Utf8>`, not null): the columns whose value the change does not carry because they kept
-  their previous value, such as a Postgres TOAST value an update left alone. Their data column is NULL; the caller
-  keeps the row's previous value.
+- `_cdc_unavailable` (`List<Utf8>`, not null): the columns whose value the change does not carry: a value its
+  source did not send, such as a Postgres TOAST value an update left alone or a column besides the row identity
+  of a delete whose source sends only its key, and every column of a truncate. Their data column is NULL; a NULL
+  in a column not listed is the row's own. A placeholder value in the column, as Debezium writes, has no room in a
+  typed Arrow column. A row carries every value its source sends, under whatever setting the source has; none is
+  dropped to match a default.
 
 Each data column of the table's row identity, the columns a caller merges its rows on, carries the Arrow field
 metadata `cdcx.identity` set to `true`, so a caller with many tables declares no key for any of them.

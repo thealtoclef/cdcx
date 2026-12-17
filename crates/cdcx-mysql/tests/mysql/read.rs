@@ -194,6 +194,9 @@ async fn ends_a_transaction_the_binlog_closes_with_a_rollback() {
 
     let (batches, _) = f.read_all(options).await;
 
-    assert_eq!(all(&batches, &["_cdc_op"]), ["_cdc_op=truncate"]);
+    assert_eq!(
+        all(&batches, &["_cdc_op", "_cdc_unavailable"]),
+        ["_cdc_op=truncate _cdc_unavailable=[id]"]
+    );
     assert_eq!(batches[0].position(), &rolled_back);
 }

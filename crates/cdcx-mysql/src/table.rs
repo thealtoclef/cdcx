@@ -73,6 +73,12 @@ impl TableBuffer {
         for (column, cell) in self.columns.iter_mut().zip(row) {
             column.push(cell);
         }
+        // a truncate's row carries no data
+        if operation == Operation::Truncate {
+            for column in &self.relation.columns {
+                self.changes.mark_unavailable(&column.name);
+            }
+        }
         self.changes.append(operation, commit_timestamp_nanos);
         self.positions.append_value(position);
     }

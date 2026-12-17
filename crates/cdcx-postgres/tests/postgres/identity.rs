@@ -4,7 +4,7 @@ use cdcx_postgres::PostgresReader;
 use crate::fixture::{Fixture, identity, rows};
 
 #[tokio::test]
-async fn emits_a_delete_of_the_old_key_when_a_full_identity_update_changes_the_key() {
+async fn reads_whole_old_rows_when_a_full_identity_update_changes_the_key_and_a_delete_removes_it() {
     let f = Fixture::new(
         "full_key",
         &[
@@ -21,20 +21,22 @@ async fn emits_a_delete_of_the_old_key_when_a_full_identity_update_changes_the_k
     let start = f.position().await;
     f.execute("UPDATE full_key SET id = 2 WHERE id = 1").await;
     f.execute("UPDATE full_key SET label = 'b' WHERE id = 2").await;
+    f.execute("DELETE FROM full_key WHERE id = 2").await;
     let stop = f.position().await;
 
     let (batches, _) = f.read_all(f.options(&["full_key"], start, stop)).await;
 
     let all: Vec<String> = batches
         .iter()
-        .flat_map(|b| rows(b.batch(), &["id", "label", "_cdc_op", "_cdc_unchanged"]))
+        .flat_map(|b| rows(b.batch(), &["id", "label", "_cdc_op", "_cdc_unavailable"]))
         .collect();
     assert_eq!(
         all,
         [
-            "id=1 label=a _cdc_op=delete _cdc_unchanged=[]",
-            "id=2 label=a _cdc_op=update _cdc_unchanged=[]",
-            "id=2 label=b _cdc_op=update _cdc_unchanged=[]",
+            "id=1 label=a _cdc_op=delete _cdc_unavailable=[]",
+            "id=2 label=a _cdc_op=update _cdc_unavailable=[]",
+            "id=2 label=b _cdc_op=update _cdc_unavailable=[]",
+            "id=2 label=b _cdc_op=delete _cdc_unavailable=[]",
         ]
     );
     assert!(batches.iter().all(|batch| identity(batch.batch()) == ["id"]));
@@ -66,13 +68,13 @@ async fn lists_an_unchanged_toast_value_that_a_default_identity_key_change_does_
 
     let all: Vec<String> = batches
         .iter()
-        .flat_map(|b| rows(b.batch(), &["id", "_cdc_op", "_cdc_unchanged"]))
+        .flat_map(|b| rows(b.batch(), &["id", "_cdc_op", "_cdc_unavailable"]))
         .collect();
     assert_eq!(
         all,
         [
-            "id=1 _cdc_op=delete _cdc_unchanged=[]",
-            "id=2 _cdc_op=update _cdc_unchanged=[big]",
+            "id=1 _cdc_op=delete _cdc_unavailable=[big]",
+            "id=2 _cdc_op=update _cdc_unavailable=[big]",
         ]
     );
     assert!(batches.iter().all(|batch| identity(batch.batch()) == ["id"]));
@@ -108,15 +110,15 @@ async fn reads_a_table_without_a_primary_key_by_its_replica_identity_index() {
     // a changed identity arrives as the old key: the old row is gone
     let all: Vec<String> = changes
         .iter()
-        .flat_map(|b| rows(b.batch(), &["code", "label", "_cdc_op"]))
+        .flat_map(|b| rows(b.batch(), &["code", "label", "_cdc_op", "_cdc_unavailable"]))
         .collect();
     assert_eq!(
         all,
         [
-            "code=1 label=NULL _cdc_op=delete",
-            "code=3 label=a _cdc_op=update",
-            "code=2 label=c _cdc_op=update",
-            "code=2 label=NULL _cdc_op=delete",
+            "code=1 label=NULL _cdc_op=delete _cdc_unavailable=[label]",
+            "code=3 label=a _cdc_op=update _cdc_unavailable=[]",
+            "code=2 label=c _cdc_op=update _cdc_unavailable=[]",
+            "code=2 label=NULL _cdc_op=delete _cdc_unavailable=[label]",
         ]
     );
 }
@@ -282,4 +284,63 @@ async fn fails_naming_the_key_column_renamed_after_changes_of_a_full_identity_ta
 
     // the stream's rows name the key `id`, the catalog `order_id`; a guessed key could miss a key change
     assert!(err.contains("id") && err.contains("public.full_renamed"), "{err}");
+}
+
+#[tokio::test]
+async fn fails_on_an_old_key_without_the_row_identity_from_a_partition_with_another_replica_identity() {
+    let f = Fixture::new(
+        "split_identity",
+        &[
+            "CREATE TABLE split_identity (id int, region text, code int NOT NULL, PRIMARY KEY (id, region)) \
+             PARTITION BY LIST (region)",
+            "CREATE TABLE split_identity_eu PARTITION OF split_identity FOR VALUES IN ('eu')",
+            "CREATE UNIQUE INDEX split_identity_eu_code ON split_identity_eu (code)",
+            "ALTER TABLE split_identity_eu REPLICA IDENTITY USING INDEX split_identity_eu_code",
+            "CREATE PUBLICATION pub_split_identity FOR TABLE split_identity WITH (publish_via_partition_root = true)",
+            "SELECT pg_create_logical_replication_slot('slot_split_identity', 'pgoutput')",
+            "INSERT INTO split_identity VALUES (1, 'eu', 7)",
+        ],
+    )
+    .await;
+    let start = f.position().await;
+    f.execute("DELETE FROM split_identity WHERE id = 1").await;
+    let stop = f.position().await;
+
+    let err = f.read_err(f.options(&["split_identity"], start, stop)).await;
+
+    assert!(err.contains("split_identity") && err.contains("column id"), "{err}");
+}
+
+#[tokio::test]
+async fn keeps_the_values_an_old_key_from_a_partition_logging_full_rows_carries() {
+    let f = Fixture::new(
+        "full_leaf",
+        &[
+            "CREATE TABLE full_leaf (id int, region text, label text, PRIMARY KEY (id, region)) \
+             PARTITION BY LIST (region)",
+            "CREATE TABLE full_leaf_eu PARTITION OF full_leaf FOR VALUES IN ('eu')",
+            "ALTER TABLE full_leaf_eu REPLICA IDENTITY FULL",
+            "CREATE PUBLICATION pub_full_leaf FOR TABLE full_leaf WITH (publish_via_partition_root = true)",
+            "SELECT pg_create_logical_replication_slot('slot_full_leaf', 'pgoutput')",
+            "INSERT INTO full_leaf VALUES (1, 'eu', 'a'), (2, 'eu', NULL)",
+        ],
+    )
+    .await;
+    let start = f.position().await;
+    f.execute("DELETE FROM full_leaf WHERE id IN (1, 2)").await;
+    let stop = f.position().await;
+
+    let (batches, _) = f.read_all(f.options(&["full_leaf"], start, stop)).await;
+
+    // a NULL beside the key of an old key tuple is no value: it cannot be told from one the key leaves out
+    assert_eq!(
+        batches
+            .iter()
+            .flat_map(|b| rows(b.batch(), &["id", "label", "_cdc_op", "_cdc_unavailable"]))
+            .collect::<Vec<_>>(),
+        [
+            "id=1 label=a _cdc_op=delete _cdc_unavailable=[]",
+            "id=2 label=NULL _cdc_op=delete _cdc_unavailable=[label]",
+        ]
+    );
 }

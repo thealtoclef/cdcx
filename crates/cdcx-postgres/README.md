@@ -12,6 +12,13 @@ columns with the Arrow field metadata `cdcx.identity` set to `true`. A table wit
 cannot be told apart, and so is a table with a primary key whose replica identity index is another, as its updates
 would not carry the key it is merged on.
 
+A delete, and the delete an update that changes the row identity yields for the old key, carries the old row as
+Postgres sends it. Under the default replica identity, or `REPLICA IDENTITY USING INDEX`, that is the row identity:
+the other columns are NULL and listed in `_cdc_unavailable`, as is a TOAST value an update left unchanged. Under
+`REPLICA IDENTITY FULL` it is the whole old row, which also fills an update's unchanged TOAST values; FULL writes
+every old row to the WAL, so setting it is the source owner's choice, for tables whose deleted values a caller
+keeps.
+
 A snapshot of a partitioned table reads each leaf partition by its own name, so the user needs `SELECT` on every
 leaf, not only on the partitioned table; `ALTER DEFAULT PRIVILEGES` covers partitions created later.
 
@@ -50,9 +57,10 @@ of them yields a row.
 
 | Case | What cdcx does | What the caller does |
 |---|---|---|
-| An update that changes the row identity and leaves a TOAST value (a large value stored out of line) unchanged, under the default `REPLICA IDENTITY DEFAULT` or `REPLICA IDENTITY USING INDEX` | Postgres sends the value nowhere; the column is NULL and listed in `_cdc_unchanged`. No stored row exists under the new key to keep it from | Re-read the row from the source by key, or set `REPLICA IDENTITY FULL` on tables whose keys change |
-| An update that moves a row's identity from a snapshot chunk not yet read into one already read | The row arrives only as that update; a TOAST value it left unchanged is in neither the snapshot nor the change, and is listed in `_cdc_unchanged` | As above |
+| An update that changes the row identity and leaves a TOAST value (a large value stored out of line) unchanged, under the default `REPLICA IDENTITY DEFAULT` or `REPLICA IDENTITY USING INDEX` | Postgres sends the value nowhere; the column is NULL and listed in `_cdc_unavailable`. No stored row exists under the new key to keep it from | Re-read the row from the source by key, or set `REPLICA IDENTITY FULL` on tables whose keys change |
+| An update that moves a row's identity from a snapshot chunk not yet read into one already read | The row arrives only as that update; a TOAST value it left unchanged is in neither the snapshot nor the change, and is listed in `_cdc_unavailable` | As above |
 | A primary key column renamed, on a table with `REPLICA IDENTITY FULL`, while changes written before the rename are not yet read | The read fails naming the column, on every retry: the stream names the key by its old name, and the current catalog by its new one, so cdcx cannot tell which column is the key | Rename the column back, read past the rename's position, then rename it again; or take a new snapshot and start reading after the rename |
+| A partition of a table published through its root, with a replica identity index other than the root's key | Its updates and deletes carry the index's columns as the old key, without the root's key columns; the read fails at the first, naming the column and the position | Give every partition the table's replica identity, then take a new snapshot of the table and read from after that position |
 | A table left without a primary key or replica identity index for a while, as between dropping its primary key and adding it again, with unread changes written in that time | The read fails at the Relation message that flags no key, naming its position: the rows there have no identity to mark | Take a new snapshot of the table and read from after that position |
 | A partition detached, or attached again under another bound, after a snapshot of its table was planned | Its chunks fail, naming the partition, and its planned and current bounds when it was attached again under another bound, so no chunk reads rows the plan did not cover | Take a new snapshot of the table |
 | A table dropped and created again under its name while a snapshot chunk is read | The chunk's next batch fails, so no row of the new table is read as the old one's; the batches already returned hold the old table's rows | Take a new snapshot of the table |
