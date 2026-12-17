@@ -7,3 +7,4 @@
 pub use cdcx_core::*;
 pub use cdcx_mysql as mysql;
 pub use cdcx_postgres as postgres;
+pub use cdcx_spanner as spanner;

@@ -1,0 +1,31 @@
+[package]
+name = "cdcx-spanner"
+description = "cdcx source for Spanner: change stream records and primary key range snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-cast.workspace = true
+arrow-schema.workspace = true
+cdcx-core.workspace = true
+futures-util.workspace = true
+google-cloud-auth.workspace = true
+google-cloud-spanner.workspace = true
+google-cloud-wkt.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+google-cloud-lro = "1"
+google-cloud-spanner-admin-database-v1 = { version = "1", default-features = false }
+google-cloud-spanner-admin-instance-v1 = { version = "1", default-features = false }
+testcontainers.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

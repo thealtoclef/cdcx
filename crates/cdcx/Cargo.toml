@@ -10,6 +10,7 @@ license.workspace = true
 cdcx-core.workspace = true
 cdcx-mysql.workspace = true
 cdcx-postgres.workspace = true
+cdcx-spanner.workspace = true
 
 [lints]
 workspace = true

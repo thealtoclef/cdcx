@@ -5,6 +5,7 @@ use pyo3::prelude::*;
 mod glue;
 mod mysql;
 mod postgres;
+mod spanner;
 
 create_exception!(
     cdcx,
@@ -42,9 +43,15 @@ fn _cdcx(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(mysql::mysql_read, module)?)?;
     module.add_function(wrap_pyfunction!(mysql::mysql_plan_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(mysql::mysql_snapshot, module)?)?;
+    module.add_function(wrap_pyfunction!(spanner::spanner_current_position, module)?)?;
+    module.add_function(wrap_pyfunction!(spanner::spanner_read, module)?)?;
+    module.add_function(wrap_pyfunction!(spanner::spanner_plan_snapshot, module)?)?;
+    module.add_function(wrap_pyfunction!(spanner::spanner_snapshot, module)?)?;
     module.add_class::<mysql::MysqlChanges>()?;
     module.add_class::<mysql::MysqlSnapshotRows>()?;
     module.add_class::<postgres::PostgresChanges>()?;
     module.add_class::<postgres::PostgresSnapshotRows>()?;
+    module.add_class::<spanner::SpannerChanges>()?;
+    module.add_class::<spanner::SpannerSnapshotRows>()?;
     Ok(())
 }

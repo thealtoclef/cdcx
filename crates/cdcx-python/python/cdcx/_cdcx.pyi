@@ -3,7 +3,7 @@ from typing import Literal
 
 import pyarrow as pa
 
-from cdcx._types import SnapshotChunk
+from cdcx._types import SnapshotChunk, SpannerConnection
 
 __version__: str
 
@@ -27,6 +27,16 @@ class PostgresChanges(Iterator[tuple[tuple[str, str], pa.RecordBatch, str]]):
 
 class PostgresSnapshot(Iterator[pa.RecordBatch]):
     def __iter__(self) -> PostgresSnapshot: ...
+    def __next__(self) -> pa.RecordBatch: ...
+
+class SpannerChanges(Iterator[tuple[tuple[str, str], pa.RecordBatch, str]]):
+    @property
+    def position(self) -> str | None: ...
+    def __iter__(self) -> SpannerChanges: ...
+    def __next__(self) -> tuple[tuple[str, str], pa.RecordBatch, str]: ...
+
+class SpannerSnapshot(Iterator[pa.RecordBatch]):
+    def __iter__(self) -> SpannerSnapshot: ...
     def __next__(self) -> pa.RecordBatch: ...
 
 def postgres_prepare(*, connection: str, slot: str, publication: str, tables: list[tuple[str, str]]) -> str: ...
@@ -68,3 +78,25 @@ def mysql_plan_snapshot(
 def mysql_snapshot(
     *, connection: str, chunk: SnapshotChunk, batch_rows: int = 10_000, batch_bytes: int = 1 << 30
 ) -> MysqlSnapshot: ...
+def spanner_current_position(connection: SpannerConnection) -> str: ...
+def spanner_read(
+    *,
+    connection: SpannerConnection,
+    change_stream: str,
+    tables: list[tuple[str, str]],
+    start: str,
+    stop: str,
+    batch_rows: int = 10_000,
+    batch_bytes: int = 1 << 30,
+) -> SpannerChanges: ...
+def spanner_plan_snapshot(
+    *, connection: SpannerConnection, table: tuple[str, str], chunk_rows: int = 100_000
+) -> list[SnapshotChunk]: ...
+def spanner_snapshot(
+    *,
+    connection: SpannerConnection,
+    chunk: SnapshotChunk,
+    batch_rows: int = 10_000,
+    batch_bytes: int = 1 << 30,
+    data_boost: bool = False,
+) -> SpannerSnapshot: ...

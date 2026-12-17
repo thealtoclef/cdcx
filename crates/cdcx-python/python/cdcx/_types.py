@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 
 class SnapshotPartition(TypedDict):
@@ -25,3 +25,30 @@ class SnapshotChunk(TypedDict):
     key_types: list[str]
     start: list[str | None] | None
     end: list[str | None] | None
+
+
+class SpannerApplicationDefault(TypedDict):
+    """A Spanner database, reached with Google's Application Default Credentials."""
+
+    database: str
+    credentials: Literal["application_default"]
+
+
+class SpannerServiceAccountKey(TypedDict):
+    """A Spanner database, reached with a service account key, as the JSON Google issues it."""
+
+    database: str
+    credentials: Literal["service_account_key"]
+    service_account_key: str
+
+
+class SpannerEmulator(TypedDict):
+    """A database of the Spanner emulator at `emulator_host` (`host:port`), reached over plain gRPC."""
+
+    database: str
+    credentials: Literal["emulator"]
+    emulator_host: str
+
+
+SpannerConnection = SpannerApplicationDefault | SpannerServiceAccountKey | SpannerEmulator
+"""A Spanner database, as `projects/<project>/instances/<instance>/databases/<database>`, and how to reach it."""
