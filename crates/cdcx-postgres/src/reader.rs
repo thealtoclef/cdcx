@@ -16,9 +16,9 @@ use tokio_postgres::{Client, Config, CopyBothDuplex};
 
 use super::Lsn;
 use super::session::{
-    CLOSE_TIMEOUT, Relation as CatalogRelation, check_publication, check_replica_identity, check_slot_plugin, connect,
-    disconnect, parse_config, query_lsn, quote_identifier, quote_literal, read_identity, read_table_oids,
-    read_type_catalog, simple_query,
+    CLOSE_TIMEOUT, Polled, Relation as CatalogRelation, check_publication, check_replica_identity, check_slot_plugin,
+    connect, disconnect, parse_config, poll_until, query_lsn, quote_identifier, quote_literal, read_identity,
+    read_table_oids, read_type_catalog, simple_query,
 };
 use super::table::{Relation, RowChange, TableBuffer, Tuple};
 use super::types::TypeCatalog;
@@ -36,8 +36,6 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 /// `STATUS_INTERVAL`, so a live server answers well within it, and only a dead connection stays silent this long.
 /// It matches the server's default `wal_sender_timeout`, after which the server gives up on a silent reader too.
 const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
-/// How often the reader checks whether a slot held by another session was released.
-const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STANDBY_STATUS_UPDATE_TAG: u8 = b'r';
 
 type ReplicationSink = SplitSink<CopyBothDuplex<Bytes>, Bytes>;
@@ -65,11 +63,13 @@ pub struct ReadOptions {
     pub slot_wait: Duration,
 }
 
-/// The current WAL insert position: a read that stops there reads every change committed before the call.
+/// The WAL position the server has flushed: a read that stops there reads every change committed before the call.
+/// Every commit record before it has finished its flush, so a commit before it that a primary's snapshot does not
+/// see yet is only leaving the list of running transactions, or waiting for a synchronous standby.
 pub async fn current_position(connection: &str) -> Result<Lsn> {
     let config = parse_config(connection)?;
     let (client, task) = connect(&config).await?;
-    let result = query_lsn(&client, "SELECT pg_current_wal_lsn()::text").await;
+    let result = query_lsn(&client, "SELECT pg_current_wal_flush_lsn()::text").await;
     disconnect(client, task).await;
     result
 }
@@ -717,48 +717,45 @@ async fn check_slot(client: &Client, options: &ReadOptions) -> Result<()> {
          to_jsonb(s) ->> 'invalidation_reason' FROM pg_replication_slots s WHERE slot_name = {}",
         quote_literal(&options.slot)
     );
-    let started = Instant::now();
-    let mut waiting = false;
-    let confirmed = loop {
-        let rows = simple_query(client, &query).await?;
-        let row = rows.into_iter().next().ok_or_else(|| Error::SlotNotFound {
-            slot: options.slot.clone(),
-        })?;
-        let mut row = row.into_iter();
-        check_slot_plugin(&options.slot, row.next().flatten().as_deref())?;
-        let confirmed = row.next().flatten();
-        let active = row.next().flatten();
-        if row.next().flatten().as_deref() == Some("lost") {
-            return Err(Error::SlotInvalidated {
+    let confirmed = poll_until(
+        options.slot_wait,
+        || async {
+            let rows = simple_query(client, &query).await?;
+            let row = rows.into_iter().next().ok_or_else(|| Error::SlotNotFound {
                 slot: options.slot.clone(),
-                reason: row.next().flatten(),
-            });
-        }
-        // a previous session releases the slot only once it has exited
-        match active {
-            None => break confirmed,
-            Some(pid) if started.elapsed() >= options.slot_wait => {
-                return Err(Error::SlotInUse {
+            })?;
+            let mut row = row.into_iter();
+            check_slot_plugin(&options.slot, row.next().flatten().as_deref())?;
+            let confirmed = row.next().flatten();
+            let active = row.next().flatten();
+            if row.next().flatten().as_deref() == Some("lost") {
+                return Err(Error::SlotInvalidated {
                     slot: options.slot.clone(),
-                    pid,
-                    waited_ms: started.elapsed().as_millis(),
+                    reason: row.next().flatten(),
                 });
             }
-            Some(pid) => {
-                if !waiting {
-                    waiting = true;
-                    tracing::info!(
-                        target: LOG_TARGET,
-                        slot = %options.slot,
-                        %pid,
-                        slot_wait_ms = options.slot_wait.as_millis(),
-                        "Waiting for another session to release the slot"
-                    );
-                }
-                tokio::time::sleep(SLOT_POLL_INTERVAL).await;
-            }
-        }
-    };
+            // a previous session releases the slot only once it has exited
+            Ok(match active {
+                None => Polled::Done(confirmed),
+                Some(pid) => Polled::Waiting(pid),
+            })
+        },
+        |pid| {
+            tracing::info!(
+                target: LOG_TARGET,
+                slot = %options.slot,
+                %pid,
+                slot_wait_ms = options.slot_wait.as_millis(),
+                "Waiting for another session to release the slot"
+            );
+        },
+        |pid, waited| Error::SlotInUse {
+            slot: options.slot.clone(),
+            pid,
+            waited_ms: waited.as_millis(),
+        },
+    )
+    .await?;
     // a slot that has not confirmed anything yet streams from wherever it was created
     if let Some(confirmed) = confirmed {
         let confirmed: Lsn = confirmed.parse()?;

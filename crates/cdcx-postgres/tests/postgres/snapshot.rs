@@ -1,10 +1,12 @@
+use std::time::Duration;
+
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
 use cdcx_core::{
     BatchStream, MAX_BATCH_BYTES, OPERATION_COLUMN, POSITION_COLUMN, SnapshotChunk, SnapshotPartition,
     SnapshotPlanOptions, TableRef,
 };
-use cdcx_postgres::{PostgresSnapshot, SnapshotOptions, plan_snapshot};
+use cdcx_postgres::{PlanOptions, PostgresSnapshot, SnapshotOptions, plan_snapshot};
 
 use crate::fixture::{Fixture, rows};
 
@@ -84,9 +86,13 @@ async fn reads_an_empty_table_as_no_batches() {
 #[tokio::test]
 async fn fails_to_plan_a_missing_table() {
     let f = Fixture::new("missing", &[]).await;
-    let options = SnapshotPlanOptions {
-        table: TableRef::new("public", "nope"),
-        chunk_rows: 1000,
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new("public", "nope"),
+            chunk_rows: 1000,
+        },
+        position: f.position().await,
+        position_wait: Duration::ZERO,
     };
 
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
@@ -105,9 +111,13 @@ async fn fails_to_plan_a_view() {
     )
     .await;
 
-    let options = SnapshotPlanOptions {
-        table: TableRef::new("public", "v"),
-        chunk_rows: 1000,
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new("public", "v"),
+            chunk_rows: 1000,
+        },
+        position: f.position().await,
+        position_wait: Duration::ZERO,
     };
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
 
@@ -117,9 +127,13 @@ async fn fails_to_plan_a_view() {
 #[tokio::test]
 async fn rejects_a_zero_chunk_size() {
     let f = Fixture::new("zero_chunk", &["CREATE TABLE zero_chunk (id int PRIMARY KEY)"]).await;
-    let options = SnapshotPlanOptions {
-        table: TableRef::new("public", "zero_chunk"),
-        chunk_rows: 0,
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new("public", "zero_chunk"),
+            chunk_rows: 0,
+        },
+        position: f.position().await,
+        position_wait: Duration::ZERO,
     };
 
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
@@ -130,9 +144,13 @@ async fn rejects_a_zero_chunk_size() {
 #[tokio::test]
 async fn fails_to_plan_a_table_without_a_primary_key() {
     let f = Fixture::new("keyless", &["CREATE TABLE keyless (id int)"]).await;
-    let options = SnapshotPlanOptions {
-        table: TableRef::new("public", "keyless"),
-        chunk_rows: 1000,
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new("public", "keyless"),
+            chunk_rows: 1000,
+        },
+        position: f.position().await,
+        position_wait: Duration::ZERO,
     };
 
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
@@ -233,6 +251,8 @@ async fn fails_to_read_a_chunk_once_the_primary_key_changed() {
 
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -334,6 +354,8 @@ async fn fails_a_chunk_whose_partition_left_the_table_since_planning() {
 
     let options = SnapshotOptions {
         chunk: high,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -363,6 +385,8 @@ async fn fails_a_chunk_whose_partition_was_replaced_between_batches() {
     let [chunk] = f.plan("moved", 1000).await.try_into().unwrap();
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -400,6 +424,8 @@ async fn fails_a_chunk_whose_partition_was_attached_again_under_another_bound() 
 
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -427,6 +453,8 @@ async fn fails_a_chunk_naming_a_partition_of_a_table_that_has_none() {
 
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -447,6 +475,8 @@ async fn fails_a_chunk_whose_bound_holds_null() {
 
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -557,6 +587,8 @@ async fn fails_to_read_a_chunk_once_a_key_type_changed() {
 
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -582,6 +614,8 @@ async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
     let [chunk] = f.plan("snap_broken", 1000).await.try_into().unwrap();
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -659,6 +693,8 @@ async fn holds_no_transaction_or_lock_between_batches_and_follows_a_column_added
     let [chunk] = f.plan("snap_short", 1000).await.try_into().unwrap();
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -720,6 +756,8 @@ async fn fails_a_chunk_whose_table_was_dropped_and_created_again_between_batches
     let [chunk] = f.plan("snap_recreated", 1000).await.try_into().unwrap();
     let options = SnapshotOptions {
         chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };

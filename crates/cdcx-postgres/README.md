@@ -22,6 +22,19 @@ keeps.
 A snapshot of a partitioned table reads each leaf partition by its own name, so the user needs `SELECT` on every
 leaf, not only on the partitioned table; `ALTER DEFAULT PRIVILEGES` covers partitions created later.
 
+## Snapshots from a hot standby
+
+Planning and chunk reads take the connection of any server that holds the table's rows: the primary the slot is
+on, or a hot standby of it (a read replica, in managed services), so a large table's snapshot costs the primary
+nothing. Each takes `position`, the position the table's changes are read from, as `current_position` gives it, and
+checks the server against it before reading: a standby waits up to `position_wait` until it has replayed up to
+it, and a primary that has not flushed it fails at once. The standby needs no setting. It must be a physical
+standby of the slot's server: a logical subscriber or another cluster has positions of its own, which cdcx cannot
+tell from the primary's.
+
+Changes are still read from the primary: decoding on a standby needs `hot_standby_feedback`, which lets the
+standby's queries hold back vacuum on the primary.
+
 ## Logging
 
 cdcx logs through `tracing` under the target `cdcx.postgres`; in Python the events arrive on the `logging` logger of
@@ -41,7 +54,9 @@ listed only when data is lost even so.
 
 These are limits of logical decoding itself; every tool that reads it, Debezium, supabase/etl, RisingWave and
 Materialize included, has them. Detecting them would need an event trigger or a table on the source, which cdcx
-does not install (it assumes default source configuration), or a row count on every read, which is a full scan.
+does not install (it assumes default source configuration), or a row count on every read, which is a full scan. The
+synchronous commit is a limit of snapshots read as short transactions apart from the slot, which hold nothing on
+the source.
 
 | Source event | What the stream shows | What the caller does |
 |---|---|---|
@@ -49,6 +64,7 @@ does not install (it assumes default source configuration), or a row count on ev
 | `ALTER TABLE ... DETACH PARTITION` | Nothing: the rows leave without a delete | Take a new snapshot after detaching |
 | `TRUNCATE` of one partition, under `publish_via_partition_root = true` | Nothing: pgoutput skips a partition's truncate when it publishes through the root | Take a new snapshot after truncating a partition; truncating the root arrives as a `truncate` row |
 | A snapshot chunk loaded after changes that followed it, such as a hard delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the row identity ordered by `_cdc_position` |
+| A commit that waits for a synchronous standby (`synchronous_standby_names`) while the start position is read, with the snapshot read on the primary | Nothing: the commit is before the position, so the change read skips it, and still running to the primary's snapshots | Read snapshots from a hot standby, which makes a commit visible as it replays it |
 
 A test reads a partitioned table across an attach, a detach and a single-partition truncate, and checks that none
 of them yields a row.
@@ -57,6 +73,7 @@ of them yields a row.
 
 | Case | What cdcx does | What the caller does |
 |---|---|---|
+| A snapshot chunk read on a hot standby while it replays a lock the primary took (DDL, `TRUNCATE`, or a vacuum truncating empty pages at a table's end) | After `max_standby_streaming_delay` (30 s by default) the standby cancels the page and the chunk read fails | Read the chunk again |
 | An update that changes the row identity and leaves a TOAST value (a large value stored out of line) unchanged, under the default `REPLICA IDENTITY DEFAULT` or `REPLICA IDENTITY USING INDEX` | Postgres sends the value nowhere; the column is NULL and listed in `_cdc_unavailable`. No stored row exists under the new key to keep it from | Re-read the row from the source by key, or set `REPLICA IDENTITY FULL` on tables whose keys change |
 | An update that moves a row's identity from a snapshot chunk not yet read into one already read | The row arrives only as that update; a TOAST value it left unchanged is in neither the snapshot nor the change, and is listed in `_cdc_unavailable` | As above |
 | A primary key column renamed, on a table with `REPLICA IDENTITY FULL`, while changes written before the rename are not yet read | The read fails naming the column, on every retry: the stream names the key by its old name, and the current catalog by its new one, so cdcx cannot tell which column is the key | Rename the column back, read past the rename's position, then rename it again; or take a new snapshot and start reading after the rename |

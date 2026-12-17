@@ -1,16 +1,13 @@
 //! edge cases other change data capture tools got wrong, each read through cdcx and checked against the source
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use cdcx_core::{ChangeBatch, SnapshotChunk};
+use cdcx_core::{ChangeBatch, SnapshotChunk, SnapshotPlanOptions};
 use cdcx_postgres::Lsn;
 
-use crate::fixture::{Fixture, rows};
-
-fn all(batches: &[ChangeBatch<Lsn>], columns: &[&str]) -> Vec<String> {
-    batches.iter().flat_map(|b| rows(b.batch(), columns)).collect()
-}
+use crate::fixture::{Fixture, all, rows};
 
 #[tokio::test]
 async fn chains_reads_over_interleaved_transactions_without_loss_or_repeats() {
@@ -180,9 +177,13 @@ async fn reads_special_characters_and_identifiers_alike_in_changes_and_snapshots
     let (batches, _) = f.read_all(options).await;
     let plan = cdcx_postgres::plan_snapshot(
         &f.connection,
-        &cdcx_core::SnapshotPlanOptions {
-            table: table.clone(),
-            chunk_rows: 1,
+        &cdcx_postgres::PlanOptions {
+            plan: SnapshotPlanOptions {
+                table: table.clone(),
+                chunk_rows: 1,
+            },
+            position: f.position().await,
+            position_wait: Duration::ZERO,
         },
     )
     .await

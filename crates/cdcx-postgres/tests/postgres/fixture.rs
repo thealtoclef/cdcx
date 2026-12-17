@@ -9,7 +9,7 @@ use cdcx_core::{
     BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef, identity_columns,
 };
 use cdcx_postgres::{
-    Lsn, PostgresReader, PostgresSnapshot, ReadOptions, SnapshotOptions, current_position, plan_snapshot,
+    Lsn, PlanOptions, PostgresReader, PostgresSnapshot, ReadOptions, SnapshotOptions, current_position, plan_snapshot,
 };
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -197,9 +197,13 @@ impl Fixture {
     }
 
     pub async fn plan(&self, table: &str, chunk_rows: u64) -> Vec<SnapshotChunk> {
-        let options = SnapshotPlanOptions {
-            table: TableRef::new("public", table),
-            chunk_rows,
+        let options = PlanOptions {
+            plan: SnapshotPlanOptions {
+                table: TableRef::new("public", table),
+                chunk_rows,
+            },
+            position: self.position().await,
+            position_wait: Duration::ZERO,
         };
         plan_snapshot(&self.connection, &options).await.unwrap()
     }
@@ -212,6 +216,8 @@ impl Fixture {
     ) -> Vec<ChangeBatch<()>> {
         let options = SnapshotOptions {
             chunk,
+            position: self.position().await,
+            position_wait: Duration::ZERO,
             batch_rows,
             batch_bytes,
         };
@@ -256,17 +262,45 @@ impl Standby {
         row.get::<_, String>(0).parse().unwrap()
     }
 
-    /// Every row of a table, planned and read on the standby, each chunk of one row.
-    pub async fn snapshot(&self, table: &str) -> Vec<ChangeBatch<()>> {
-        let plan = SnapshotPlanOptions {
-            table: TableRef::new("public", table),
-            chunk_rows: 1,
+    /// Every row of a table, planned and read on the standby at or after `position`, each chunk of one row.
+    pub async fn snapshot(&self, table: &str, position: Lsn) -> Vec<ChangeBatch<()>> {
+        let plan = PlanOptions {
+            plan: SnapshotPlanOptions {
+                table: TableRef::new("public", table),
+                chunk_rows: 1,
+            },
+            position,
+            position_wait: Duration::ZERO,
         };
         let mut batches = Vec::new();
         for chunk in plan_snapshot(&self.connection, &plan).await.unwrap() {
-            batches.extend(read_chunk_from(&self.connection, chunk).await);
+            batches.extend(self.read_chunk(chunk, position).await);
         }
         batches
+    }
+
+    /// Every batch of one chunk read on the standby at or after `position`.
+    pub async fn read_chunk(&self, chunk: SnapshotChunk, position: Lsn) -> Vec<ChangeBatch<()>> {
+        let options = SnapshotOptions {
+            chunk,
+            position,
+            position_wait: Duration::ZERO,
+            batch_rows: 1000,
+            batch_bytes: MAX_BATCH_BYTES,
+        };
+        let mut snapshot = PostgresSnapshot::start(&self.connection, options).await.unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = snapshot.next_batch().await.unwrap() {
+            batches.push(batch);
+        }
+        batches
+    }
+
+    pub async fn execute(&self, sql: &str) {
+        self.client
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
 
     /// Waits until the standby replayed its primary's WAL up to `position`.
@@ -279,21 +313,6 @@ impl Standby {
         }
         panic!("the standby did not replay up to {position}");
     }
-}
-
-/// Every batch of one chunk read on the server at `connection`.
-pub async fn read_chunk_from(connection: &str, chunk: SnapshotChunk) -> Vec<ChangeBatch<()>> {
-    let options = SnapshotOptions {
-        chunk,
-        batch_rows: 1000,
-        batch_bytes: MAX_BATCH_BYTES,
-    };
-    let mut snapshot = PostgresSnapshot::start(connection, options).await.unwrap();
-    let mut batches = Vec::new();
-    while let Some(batch) = snapshot.next_batch().await.unwrap() {
-        batches.push(batch);
-    }
-    batches
 }
 
 pub async fn read_all_from(connection: &str, options: ReadOptions) -> (Vec<ChangeBatch<Lsn>>, Lsn) {
@@ -311,6 +330,11 @@ pub fn identity(batch: &RecordBatch) -> Vec<String> {
         .into_iter()
         .map(str::to_owned)
         .collect()
+}
+
+/// Each row of every batch, as `rows` writes them.
+pub fn all<P>(batches: &[ChangeBatch<P>], columns: &[&str]) -> Vec<String> {
+    batches.iter().flat_map(|b| rows(b.batch(), columns)).collect()
 }
 
 /// rows as `column=value` strings, for compact assertions

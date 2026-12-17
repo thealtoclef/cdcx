@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_postgres::{Client, Config, SimpleQueryMessage};
 
 use super::Lsn;
@@ -9,7 +10,7 @@ use super::tls::make_tls;
 use super::types::TypeCatalog;
 use cdcx_core::TableRef;
 
-use crate::{Error, Result};
+use crate::{Error, LOG_TARGET, Result};
 use cdcx_core::Error as CoreError;
 
 /// Session settings that make text values and quoted literals independent of the server's, role's and caller's settings, and keep
@@ -107,6 +108,107 @@ pub(crate) async fn query_value(client: &Client, query: &str) -> Result<String> 
 
 pub(crate) async fn query_lsn(client: &Client, query: &str) -> Result<Lsn> {
     query_value(client, query).await?.parse()
+}
+
+/// How often a wait asks the server again.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// What one poll of a bounded wait found: done, or still waiting on what the wait's message names.
+pub(crate) enum Polled<T, W> {
+    Done(T),
+    Waiting(W),
+}
+
+/// Polls `check` every `POLL_INTERVAL` until it is done or `wait` has passed. `log` runs on the first poll that
+/// waits; `timeout` makes the error from the last poll's state and the time waited.
+pub(crate) async fn poll_until<T, W, F, Fut>(
+    wait: Duration,
+    mut check: F,
+    log: impl FnOnce(&W),
+    timeout: impl FnOnce(W, Duration) -> Error,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Polled<T, W>>>,
+{
+    let started = Instant::now();
+    let mut log = Some(log);
+    loop {
+        let state = match check().await? {
+            Polled::Done(value) => return Ok(value),
+            Polled::Waiting(state) => state,
+        };
+        let waited = started.elapsed();
+        if waited >= wait {
+            return Err(timeout(state, waited));
+        }
+        if let Some(log) = log.take() {
+            log(&state);
+        }
+        tokio::time::sleep(POLL_INTERVAL.min(wait - waited)).await;
+    }
+}
+
+/// Whether the server is a hot standby, and how far its WAL goes: what a standby has replayed, which its snapshots
+/// see, or what a primary has flushed.
+const SERVER_POSITION_QUERY: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
+     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END)::text";
+
+/// Waits up to `wait` for a hot standby to replay up to `position`, so a new snapshot on it holds every change
+/// committed before it. A primary has flushed every position it gave, so one it has not is another server's and
+/// fails at once.
+pub(crate) async fn wait_for_position(client: &Client, position: Lsn, wait: Duration) -> Result<()> {
+    poll_until(
+        wait,
+        || read_replayed(client, position),
+        |reached| {
+            tracing::info!(
+                target: LOG_TARGET,
+                %position,
+                %reached,
+                position_wait_ms = wait.as_millis(),
+                "Waiting for the standby to replay up to the position"
+            );
+        },
+        |reached, waited| Error::PositionNotReached {
+            position: position.to_string(),
+            reached: reached.to_string(),
+            waited_ms: waited.as_millis(),
+        },
+    )
+    .await
+}
+
+/// Done once the server is at or past `position`; waiting on a standby's replay position short of it.
+async fn read_replayed(client: &Client, position: Lsn) -> Result<Polled<(), Lsn>> {
+    let rows = simple_query(client, SERVER_POSITION_QUERY).await?;
+    let [standby, reached] = rows
+        .into_iter()
+        .next()
+        .and_then(|row| <[Option<String>; 2]>::try_from(row).ok())
+        .ok_or_else(|| {
+            Error::Core(CoreError::UnexpectedResult {
+                query: SERVER_POSITION_QUERY.to_owned(),
+                message: "not one row of two values".to_owned(),
+            })
+        })?;
+    let standby = standby.as_deref() == Some("true");
+    let Some(reached) = reached else {
+        return Err(Error::ReplayPositionUnknown {
+            position: position.to_string(),
+        });
+    };
+    let reached: Lsn = reached.parse()?;
+    if reached >= position {
+        Ok(Polled::Done(()))
+    } else if standby {
+        Ok(Polled::Waiting(reached))
+    } else {
+        Err(Error::PositionAhead {
+            position: position.to_string(),
+            flushed: reached.to_string(),
+        })
+    }
 }
 
 pub(crate) async fn read_type_catalog(client: &Client) -> Result<TypeCatalog> {

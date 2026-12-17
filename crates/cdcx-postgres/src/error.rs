@@ -99,6 +99,30 @@ pub enum Error {
     StartAhead { start: String, current: String },
 
     #[error(
+        "Hot standby replayed up to {reached}, short of position {position}, after {waited_ms} ms: a snapshot reads a \
+         state that holds every change before the position its changes are read from, which a standby reaches as it \
+         replays its primary's WAL, and a standby of another primary never does; read again once the standby catches \
+         up, or allow a longer position_wait"
+    )]
+    PositionNotReached {
+        position: String,
+        reached: String,
+        waited_ms: u128,
+    },
+
+    #[error(
+        "Position {position} is past the WAL the primary has flushed, {flushed}: the position is another \
+         server's; a snapshot reads the primary its changes are read from, or a hot standby of it"
+    )]
+    PositionAhead { position: String, flushed: String },
+
+    #[error(
+        "Server is a hot standby that reports no WAL replay position, so a snapshot cannot tell whether it holds \
+         every change before position {position}; read the snapshot from the primary or a streaming standby"
+    )]
+    ReplayPositionUnknown { position: String },
+
+    #[error(
         "Stop position {stop} is past the source's current WAL position {current}: a read ends only at a position \
          the source has written; read the stop position from the source"
     )]

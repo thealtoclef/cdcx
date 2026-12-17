@@ -75,9 +75,12 @@ A snapshot batch has the same columns as a change batch of the table. Every row 
 same key sorts after it. `_cdc_unavailable` is empty.
 
 The snapshot is simple, not exact. The caller takes its start position before planning and reads changes from
-there. Each page sees its rows as of its own transaction, at or after that position, and every later change of
-those rows arrives as a change row. Changes in between arrive twice, once in a chunk and once as changes. The
-caller's merge on the row identity, ordered by `_cdc_position`, keeps the latest.
+there. Planning and each chunk take that position and check the server against it: a primary has flushed it, and a
+hot standby waits until it has replayed up to it. Each page sees its rows as of its own transaction, after that
+position, and every later change of those rows arrives as a change row. Changes in between arrive twice, once in a
+chunk and once as changes. The caller's merge on the row identity, ordered by `_cdc_position`, keeps the latest. A
+primary's page can miss a commit that, when the position was read, waited for a synchronous standby; a hot
+standby's cannot.
 
 ## Consequences
 

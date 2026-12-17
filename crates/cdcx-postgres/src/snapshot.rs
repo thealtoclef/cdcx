@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::task::JoinHandle;
@@ -6,7 +7,7 @@ use tokio_postgres::Client;
 
 use super::session::{
     Relation as CatalogRelation, connect, disconnect, parse_config, query_value, quote_identifier, quote_literal,
-    quote_table_name, read_identity, read_rows, read_type_catalog, simple_query,
+    quote_table_name, read_identity, read_rows, read_type_catalog, simple_query, wait_for_position,
 };
 use super::table::{Relation, TableBuffer};
 use cdcx_core::{
@@ -15,17 +16,34 @@ use cdcx_core::{
     check_chunk_partition, require_key_values, size_next_page,
 };
 
-use crate::{Error, LOG_TARGET, Result};
+use crate::{Error, LOG_TARGET, Lsn, Result};
 
 /// `_cdc_position` of a snapshot row: before every change, so a change row for the same key sorts after it.
 const SNAPSHOT_POSITION: u64 = 0;
 /// The page transaction's start time, in microseconds since the Unix epoch.
 const SNAPSHOT_TIME_QUERY: &str = "SELECT (EXTRACT(EPOCH FROM now()) * 1000000)::int8::text";
 
+/// A table's snapshot to plan.
+#[derive(Debug, Clone)]
+pub struct PlanOptions {
+    /// the table and its rows per chunk
+    pub plan: SnapshotPlanOptions,
+    /// the position the table's change reads start from: the plan reads the server's state at or after it, so a
+    /// partition created before it has its chunks; the primary's, or a position a hot standby of it reaches
+    pub position: Lsn,
+    /// how long to wait for the server to reach `position`, as a hot standby does by replaying its primary's WAL
+    pub position_wait: Duration,
+}
+
 /// What to read in a snapshot chunk.
 #[derive(Debug, Clone)]
 pub struct SnapshotOptions {
     pub chunk: SnapshotChunk,
+    /// the position the table's change reads start from: the chunk reads the server's state at or after it, so no
+    /// change before it is missing from both
+    pub position: Lsn,
+    /// how long to wait for the server to reach `position`, as a hot standby does by replaying its primary's WAL
+    pub position_wait: Duration,
     /// rows per batch
     pub batch_rows: usize,
     /// value bytes per batch, at most `MAX_BATCH_BYTES`
@@ -119,22 +137,25 @@ async fn read_chunk_leaf(
 /// A partitioned table is split along its leaf partitions, each chunk reading one leaf. The first chunk of the
 /// table, or of each leaf, is open at its start and the last at its end, so rows with keys added after planning
 /// are still read.
-pub async fn plan_snapshot(connection: &str, options: &SnapshotPlanOptions) -> Result<Vec<SnapshotChunk>> {
+///
+/// The server is the one changes are read from, or a hot standby of it that has replayed up to `position`.
+pub async fn plan_snapshot(connection: &str, options: &PlanOptions) -> Result<Vec<SnapshotChunk>> {
     let config = parse_config(connection)?;
     let (client, task) = connect(&config).await?;
     let plan = async {
-        let table = read_keyed_table(&client, &options.table).await?;
+        wait_for_position(&client, options.position, options.position_wait).await?;
+        let table = read_keyed_table(&client, &options.plan.table).await?;
         let mut ranges = KeyRanges {
             client: &client,
             table,
             leaves: Vec::new(),
         };
-        cdcx_core::plan_snapshot(&mut ranges, options).await
+        cdcx_core::plan_snapshot(&mut ranges, &options.plan).await
     }
     .await;
     disconnect(client, task).await;
     if let Ok(chunks) = &plan {
-        log_plan(options, chunks);
+        log_plan(&options.plan, chunks);
     }
     plan
 }
@@ -375,7 +396,8 @@ pub struct PostgresSnapshot {
 }
 
 impl PostgresSnapshot {
-    /// Checks that the table still has the chunk's row identity, then reads nothing until the first batch.
+    /// Waits for the server to reach the position changes are read from, checks that the table still has the
+    /// chunk's row identity, then reads nothing until the first batch.
     pub async fn start(connection: &str, options: SnapshotOptions) -> Result<Self> {
         BatchSize {
             rows: options.batch_rows,
@@ -388,6 +410,7 @@ impl PostgresSnapshot {
         let config = parse_config(connection)?;
         let (client, task) = connect(&config).await?;
         let checked = async {
+            wait_for_position(&client, options.position, options.position_wait).await?;
             let table = read_keyed_table(&client, &options.chunk.table).await?;
             check_chunk_key(&options.chunk, &table.key)?;
             let leaf_oid = match &options.chunk.partition {

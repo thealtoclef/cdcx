@@ -16,7 +16,7 @@ mod types;
 pub use error::{Error, Result};
 pub use lsn::Lsn;
 pub use reader::{PostgresReader, ReadOptions, current_position};
-pub use snapshot::{PostgresSnapshot, SnapshotOptions, plan_snapshot};
+pub use snapshot::{PlanOptions, PostgresSnapshot, SnapshotOptions, plan_snapshot};
 pub use source::{DropSlotOptions, PrepareOptions, drop_slot, prepare};
 
 /// The target of every event this crate logs; Python's logging receives them on the logger of this name.

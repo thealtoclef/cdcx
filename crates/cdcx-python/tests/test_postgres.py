@@ -24,10 +24,16 @@ def make_source(*, pg: Postgres, name: str) -> None:
     pg.sql(f"SELECT pg_create_logical_replication_slot('slot_{name}', 'pgoutput')")
 
 
+def reached(pg: Postgres) -> dict[str, Any]:
+    """The position a snapshot of `pg` must reach: its current one, which a primary has already flushed."""
+    return {"position": postgres.current_position(pg.connection), "position_wait": 0.0}
+
+
 def snapshot(*, pg: Postgres, name: str, **kwargs: Any) -> list[pa.RecordBatch]:
     batches: list[pa.RecordBatch] = []
-    for chunk in postgres.plan_snapshot(connection=pg.connection, table=("public", name)):
-        batches.extend(postgres.snapshot(connection=pg.connection, chunk=chunk, **kwargs))
+    start = reached(pg)
+    for chunk in postgres.plan_snapshot(connection=pg.connection, **start, table=("public", name)):
+        batches.extend(postgres.snapshot(connection=pg.connection, **start, chunk=chunk, **kwargs))
     return batches
 
 
@@ -216,7 +222,7 @@ def test_snapshot_matches_the_change_batches_of_the_same_rows(pg: Postgres) -> N
 
 def test_snapshot_of_a_missing_table_raises(pg: Postgres) -> None:
     with pytest.raises(cdcx.CdcxError, match="does not exist"):
-        postgres.plan_snapshot(connection=pg.connection, table=("public", "py_missing"))
+        postgres.plan_snapshot(connection=pg.connection, **reached(pg), table=("public", "py_missing"))
 
 
 def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgres) -> None:
@@ -225,7 +231,8 @@ def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgr
         " INSERT INTO py_chunks SELECT i, 'row ' || i FROM generate_series(1, 2000) i"
     )
 
-    chunks = postgres.plan_snapshot(connection=pg.connection, table=("public", "py_chunks"), chunk_rows=500)
+    start = reached(pg)
+    chunks = postgres.plan_snapshot(connection=pg.connection, **start, table=("public", "py_chunks"), chunk_rows=500)
 
     assert chunks == [
         {
@@ -264,7 +271,7 @@ def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgr
     ids = [
         i
         for chunk in chunks
-        for batch in postgres.snapshot(connection=pg.connection, chunk=chunk)
+        for batch in postgres.snapshot(connection=pg.connection, **start, chunk=chunk)
         for i in batch.column("id").to_pylist()
     ]
     assert sorted(ids) == list(range(1, 2001))
@@ -330,24 +337,33 @@ def test_reads_a_chunk_stored_as_json(pg: Postgres) -> None:
         "DROP TABLE IF EXISTS py_stored_chunk; CREATE TABLE py_stored_chunk (id int PRIMARY KEY);"
         " INSERT INTO py_stored_chunk SELECT generate_series(1, 3)"
     )
-    (chunk,) = postgres.plan_snapshot(connection=pg.connection, table=("public", "py_stored_chunk"))
+    start = reached(pg)
+    (chunk,) = postgres.plan_snapshot(connection=pg.connection, **start, table=("public", "py_stored_chunk"))
 
     stored = json.loads(json.dumps(chunk))
 
-    (batch,) = postgres.snapshot(connection=pg.connection, chunk=stored)
+    (batch,) = postgres.snapshot(connection=pg.connection, **start, chunk=stored)
     assert batch.column("id").to_pylist() == [1, 2, 3]
 
 
 def test_rejects_invalid_snapshot_arguments_and_a_missing_slot(pg: Postgres) -> None:
     pg.sql("DROP TABLE IF EXISTS py_invalid; CREATE TABLE py_invalid (id int PRIMARY KEY)")
-    (chunk,) = postgres.plan_snapshot(connection=pg.connection, table=("public", "py_invalid"))
+    start = reached(pg)
+    (chunk,) = postgres.plan_snapshot(connection=pg.connection, **start, table=("public", "py_invalid"))
 
     with pytest.raises(cdcx.CdcxError, match="at least one row"):
-        postgres.plan_snapshot(connection=pg.connection, table=("public", "py_invalid"), chunk_rows=0)
+        postgres.plan_snapshot(connection=pg.connection, **start, table=("public", "py_invalid"), chunk_rows=0)
     with pytest.raises(cdcx.CdcxError, match="between one byte"):
-        postgres.snapshot(connection=pg.connection, chunk=chunk, batch_bytes=0)
+        postgres.snapshot(connection=pg.connection, **start, chunk=chunk, batch_bytes=0)
     with pytest.raises(cdcx.CdcxError, match="does not exist"):
         postgres.drop_slot(connection=pg.connection, slot="slot_py_never_made")
+    # a position the primary has not flushed is another server's
+    with pytest.raises(cdcx.CdcxError, match="Position FFFFFFFF/0 is past the WAL the primary has flushed"):
+        postgres.plan_snapshot(
+            connection=pg.connection, table=("public", "py_invalid"), position="FFFFFFFF/0", position_wait=0.0
+        )
+    with pytest.raises(cdcx.CdcxError, match="Position wait must be"):
+        postgres.snapshot(connection=pg.connection, chunk=chunk, position="0/0", position_wait=-1.0)
 
 
 def test_chunks_read_in_parallel_threads_together_equal_one_serial_read(pg: Postgres) -> None:
@@ -355,11 +371,12 @@ def test_chunks_read_in_parallel_threads_together_equal_one_serial_read(pg: Post
         "DROP TABLE IF EXISTS py_parallel; CREATE TABLE py_parallel (id int PRIMARY KEY, body text);"
         " INSERT INTO py_parallel SELECT i, 'row ' || i FROM generate_series(1, 2000) i"
     )
-    chunks = postgres.plan_snapshot(connection=pg.connection, table=("public", "py_parallel"), chunk_rows=250)
+    start = reached(pg)
+    chunks = postgres.plan_snapshot(connection=pg.connection, **start, table=("public", "py_parallel"), chunk_rows=250)
 
     assert len(chunks) == 8
     assert_parallel_chunks_equal_one_serial_read(
         chunks=chunks,
-        read_chunk=lambda chunk: postgres.snapshot(connection=pg.connection, chunk=chunk, batch_rows=100),
+        read_chunk=lambda chunk: postgres.snapshot(connection=pg.connection, **start, chunk=chunk, batch_rows=100),
         ids=range(1, 2001),
     )

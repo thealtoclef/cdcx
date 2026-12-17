@@ -56,10 +56,16 @@ def postgres_read(
     batch_bytes: int = 1 << 30,
 ) -> PostgresChanges: ...
 def postgres_plan_snapshot(
-    *, connection: str, table: tuple[str, str], chunk_rows: int = 100_000
+    *, connection: str, table: tuple[str, str], position: str, position_wait: float, chunk_rows: int = 100_000
 ) -> list[SnapshotChunk]: ...
 def postgres_snapshot(
-    *, connection: str, chunk: SnapshotChunk, batch_rows: int = 10_000, batch_bytes: int = 1 << 30
+    *,
+    connection: str,
+    chunk: SnapshotChunk,
+    position: str,
+    position_wait: float,
+    batch_rows: int = 10_000,
+    batch_bytes: int = 1 << 30,
 ) -> PostgresSnapshot: ...
 def mysql_current_position(*, connection: str, kind: Literal["file", "gtid"]) -> str: ...
 def mysql_read(

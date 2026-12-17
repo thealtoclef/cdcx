@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cdcx::postgres::{
-    DropSlotOptions, Lsn, PostgresReader, PostgresSnapshot, PrepareOptions, ReadOptions, SnapshotOptions,
+    DropSlotOptions, Lsn, PlanOptions, PostgresReader, PostgresSnapshot, PrepareOptions, ReadOptions, SnapshotOptions,
     current_position, drop_slot, plan_snapshot, prepare,
 };
 use cdcx::{MAX_BATCH_BYTES, SnapshotPlanOptions, TableRef};
@@ -63,8 +63,6 @@ pub(crate) fn postgres_read(
     batch_rows: usize,
     batch_bytes: usize,
 ) -> PyResult<PostgresChanges> {
-    let slot_wait = Duration::try_from_secs_f64(slot_wait)
-        .map_err(|e| CdcxError::new_err(format!("Slot wait must be a non-negative number of seconds: {e}")))?;
     let options = ReadOptions {
         slot,
         publication,
@@ -74,7 +72,7 @@ pub(crate) fn postgres_read(
         stored: stored.map(parse_lsn).transpose()?,
         batch_rows,
         batch_bytes,
-        slot_wait,
+        slot_wait: parse_seconds("Slot wait", slot_wait)?,
     };
     let runtime = AsyncRuntime::new()?;
     let reader = runtime.run(py, PostgresReader::start(connection, options))?;
@@ -117,16 +115,22 @@ impl PostgresChanges {
 
 /// Plans a table's snapshot as a list of chunks, each a dict of plain values the caller can store as JSON.
 #[pyfunction]
-#[pyo3(signature = (*, connection, table, chunk_rows=DEFAULT_CHUNK_ROWS))]
+#[pyo3(signature = (*, connection, table, position, position_wait, chunk_rows=DEFAULT_CHUNK_ROWS))]
 pub(crate) fn postgres_plan_snapshot(
     py: Python<'_>,
     connection: &str,
     table: (String, String),
+    position: &str,
+    position_wait: f64,
     chunk_rows: u64,
 ) -> PyResult<Vec<Chunk>> {
-    let options = SnapshotPlanOptions {
-        table: TableRef::new(table.0, table.1),
-        chunk_rows,
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new(table.0, table.1),
+            chunk_rows,
+        },
+        position: parse_lsn(position)?,
+        position_wait: parse_seconds("Position wait", position_wait)?,
     };
     let runtime = AsyncRuntime::new()?;
     let chunks = runtime.run(py, plan_snapshot(connection, &options))?;
@@ -134,16 +138,20 @@ pub(crate) fn postgres_plan_snapshot(
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, connection, chunk, batch_rows=DEFAULT_BATCH_ROWS, batch_bytes=MAX_BATCH_BYTES))]
+#[pyo3(signature = (*, connection, chunk, position, position_wait, batch_rows=DEFAULT_BATCH_ROWS, batch_bytes=MAX_BATCH_BYTES))]
 pub(crate) fn postgres_snapshot(
     py: Python<'_>,
     connection: &str,
     chunk: ChunkArgument,
+    position: &str,
+    position_wait: f64,
     batch_rows: usize,
     batch_bytes: usize,
 ) -> PyResult<PostgresSnapshotRows> {
     let options = SnapshotOptions {
         chunk: chunk.try_into()?,
+        position: parse_lsn(position)?,
+        position_wait: parse_seconds("Position wait", position_wait)?,
         batch_rows,
         batch_bytes,
     };
@@ -178,4 +186,10 @@ impl PostgresSnapshotRows {
 
 fn parse_lsn(text: &str) -> PyResult<Lsn> {
     text.parse().map_err(to_py_err)
+}
+
+/// A wait given in seconds, as `what` names it.
+fn parse_seconds(what: &str, seconds: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|e| CdcxError::new_err(format!("{what} must be a non-negative number of seconds: {e}")))
 }
