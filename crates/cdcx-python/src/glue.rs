@@ -70,8 +70,8 @@ pub(crate) struct Chunk {
     partition: Option<Partition>,
     key: Vec<String>,
     key_types: Vec<String>,
-    start: Option<Vec<String>>,
-    end: Option<Vec<String>>,
+    start: Option<Vec<Option<String>>>,
+    end: Option<Vec<Option<String>>>,
 }
 
 impl From<SnapshotChunk> for Chunk {
@@ -102,9 +102,9 @@ pub(crate) struct ChunkArgument {
     #[pyo3(item)]
     key_types: Vec<String>,
     #[pyo3(item)]
-    start: Option<Vec<String>>,
+    start: Option<Vec<Option<String>>>,
     #[pyo3(item)]
-    end: Option<Vec<String>>,
+    end: Option<Vec<Option<String>>>,
 }
 
 impl TryFrom<ChunkArgument> for SnapshotChunk {

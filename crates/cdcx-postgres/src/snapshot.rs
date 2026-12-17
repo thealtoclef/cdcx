@@ -12,7 +12,7 @@ use super::table::{Relation, TableBuffer};
 use cdcx_core::{
     BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, SnapshotChunk,
     SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key, check_chunk_partition,
-    size_next_page,
+    require_key_values, size_next_page,
 };
 
 use crate::{Error, Result};
@@ -159,10 +159,13 @@ impl SnapshotSource for KeyRanges<'_> {
         &mut self,
         table: &TableRef,
         partition: Option<&str>,
-        _: &[KeyColumn],
-        start: Option<&[String]>,
+        key: &[KeyColumn],
+        start: Option<&[Option<String>]>,
         rows: u64,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<Vec<Option<String>>>> {
+        let names: Vec<String> = key.iter().map(|column| column.name.clone()).collect();
+        let start = require_key_values(table, &names, start)?;
+        let start = start.as_deref();
         let query = match partition {
             Some(partition) => {
                 let leaf = self
@@ -180,12 +183,14 @@ impl SnapshotSource for KeyRanges<'_> {
             .next()
             .map(|row| row.into_iter().collect::<Option<Vec<String>>>())
             .map(|values| {
-                values.ok_or_else(|| {
-                    Error::from(CoreError::UnexpectedResult {
-                        query: query.clone(),
-                        message: "a primary key value is NULL".to_owned(),
+                values
+                    .map(|values| values.into_iter().map(Some).collect())
+                    .ok_or_else(|| {
+                        Error::from(CoreError::UnexpectedResult {
+                            query: query.clone(),
+                            message: "a primary key value is NULL".to_owned(),
+                        })
                     })
-                })
             })
             .transpose()
     }
@@ -337,6 +342,9 @@ pub struct PostgresSnapshot {
     leaf_oid: Option<String>,
     columns: Vec<(String, u32, i32)>,
     relation: Option<Arc<Relation>>,
+    /// the chunk's bounds, which a Postgres key never holds NULL in
+    start: Option<Vec<String>>,
+    end: Option<Vec<String>>,
     /// key of the last row read; the next page starts after it
     after: Option<Vec<String>>,
     /// rows the next page asks for: `batch_rows`, or fewer after a page whose values reached `batch_bytes`
@@ -355,6 +363,9 @@ impl PostgresSnapshot {
             bytes: options.batch_bytes,
         }
         .check()?;
+        let chunk = &options.chunk;
+        let start = require_key_values(&chunk.table, &chunk.key, chunk.start.as_deref())?;
+        let end = require_key_values(&chunk.table, &chunk.key, chunk.end.as_deref())?;
         let config = parse_config(connection)?;
         let (client, task) = connect(&config).await?;
         let checked = async {
@@ -386,6 +397,8 @@ impl PostgresSnapshot {
             leaf_oid,
             columns: Vec::new(),
             relation: None,
+            start,
+            end,
             after: None,
             page_rows: options.batch_rows,
             batch_rows: options.batch_rows,
@@ -477,9 +490,9 @@ impl PostgresSnapshot {
         let copy = build_page_copy(
             &table,
             &self.columns,
-            self.chunk.start.as_deref(),
+            self.start.as_deref(),
             self.after.as_deref(),
-            self.chunk.end.as_deref(),
+            self.end.as_deref(),
             limit,
         );
         let mut rows = Box::pin(client.copy_out_simple(&copy).await.map_err(|source| Error::Postgres {

@@ -27,11 +27,12 @@ pub struct SnapshotChunk {
     pub key: Vec<String>,
     /// the SQL types of the key's columns, as the source names them; bounds are cast to them
     pub key_types: Vec<String>,
-    /// first key read, in the source's text form; `None` reads from the lowest key
-    pub start: Option<Vec<String>>,
-    /// key the read stops before, in the source's text form; `None` reads to the highest key, including keys added
-    /// since planning
-    pub end: Option<Vec<String>>,
+    /// first key read, each value in the source's text form or `None` for NULL, which only a Spanner key column
+    /// can hold; `None` reads from the lowest key
+    pub start: Option<Vec<Option<String>>>,
+    /// key the read stops before, in the same form; `None` reads to the highest key, including keys added since
+    /// planning
+    pub end: Option<Vec<Option<String>>>,
 }
 
 /// A partition of a table: one of the parts that already split its rows, which a snapshot splits apart.
@@ -73,16 +74,16 @@ pub trait SnapshotSource {
         table: &TableRef,
     ) -> impl Future<Output = Result<Vec<SnapshotPartition>, Self::Error>> + Send;
 
-    /// The key `rows` rows after `start` in key order, `start` included, in text form, within `partition` when the
-    /// table has partitions; `None` when fewer remain.
+    /// The key `rows` rows after `start` in key order, `start` included, each value in text form or `None` for
+    /// NULL, within `partition` when the table has partitions; `None` when fewer remain.
     fn read_bound(
         &mut self,
         table: &TableRef,
         partition: Option<&str>,
         key: &[KeyColumn],
-        start: Option<&[String]>,
+        start: Option<&[Option<String>]>,
         rows: u64,
-    ) -> impl Future<Output = Result<Option<Vec<String>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Vec<Option<String>>>, Self::Error>> + Send;
 }
 
 /// Splits a table's snapshot into chunks of about `chunk_rows` rows each. A partitioned table's partitions already
@@ -111,7 +112,7 @@ pub async fn plan_snapshot<S: SnapshotSource>(
     };
     let mut chunks = Vec::new();
     for partition in partitions {
-        let mut start: Option<Vec<String>> = None;
+        let mut start: Option<Vec<Option<String>>> = None;
         loop {
             let end = source
                 .read_bound(
@@ -138,6 +139,29 @@ pub async fn plan_snapshot<S: SnapshotSource>(
         }
     }
     Ok(chunks)
+}
+
+/// A bound's values in text form, for a source whose primary key columns are never NULL: a NULL in a bound the
+/// caller passed is an error naming the column.
+pub fn require_key_values(
+    table: &TableRef,
+    key: &[String],
+    bound: Option<&[Option<String>]>,
+) -> Result<Option<Vec<String>>, Error> {
+    let Some(bound) = bound else {
+        return Ok(None);
+    };
+    bound
+        .iter()
+        .zip(key)
+        .map(|(value, column)| {
+            value.clone().ok_or_else(|| Error::NullKeyBound {
+                table: table.to_string(),
+                column: column.clone(),
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 /// A chunk's bounds hold only for the key it was planned on: a key whose columns or types changed since is an
@@ -251,14 +275,14 @@ mod tests {
             _: &TableRef,
             partition: Option<&str>,
             _: &[KeyColumn],
-            start: Option<&[String]>,
+            start: Option<&[Option<String>]>,
             rows: u64,
-        ) -> Result<Option<Vec<String>>, Error> {
+        ) -> Result<Option<Vec<Option<String>>>, Error> {
             assert_eq!(partition.is_some(), !self.partitions.is_empty());
-            let start: u64 = start.map_or(1, |start| start[0].parse().unwrap());
+            let start: u64 = start.map_or(1, |start| start[0].as_deref().unwrap().parse().unwrap());
 
             let bound = start + rows;
-            Ok((bound <= self.rows).then(|| vec![bound.to_string()]))
+            Ok((bound <= self.rows).then(|| vec![Some(bound.to_string())]))
         }
     }
 
@@ -280,11 +304,26 @@ mod tests {
             .iter()
             .map(|chunk| {
                 (
-                    chunk.start.as_ref().map(|start| start[0].clone()),
-                    chunk.end.as_ref().map(|end| end[0].clone()),
+                    chunk.start.as_ref().and_then(|start| start[0].clone()),
+                    chunk.end.as_ref().and_then(|end| end[0].clone()),
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn takes_the_values_of_a_bound_and_rejects_a_null_one() {
+        let table = TableRef::new("public", "t");
+        let key = ["id".to_owned(), "code".to_owned()];
+
+        let values = require_key_values(&table, &key, Some(&[Some("1".to_owned()), Some("a".to_owned())])).unwrap();
+        let err = require_key_values(&table, &key, Some(&[Some("1".to_owned()), None]))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(values, Some(vec!["1".to_owned(), "a".to_owned()]));
+        assert_eq!(require_key_values(&table, &key, None).unwrap(), None);
+        assert!(err.contains("public.t") && err.contains("code"), "{err}");
     }
 
     #[test]

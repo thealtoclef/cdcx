@@ -173,8 +173,8 @@ async fn reads_every_row_exactly_once_across_key_range_chunks() {
     let chunks = f.plan("chunked", 300).await;
     assert_eq!(chunks.len(), 7, "{chunks:?}");
     assert_eq!(chunks[0].start, None);
-    assert_eq!(chunks[0].end, Some(vec!["301".to_owned()]));
-    assert_eq!(chunks[1].start, Some(vec!["301".to_owned()]));
+    assert_eq!(chunks[0].end, Some(vec![Some("301".to_owned())]));
+    assert_eq!(chunks[1].start, Some(vec![Some("301".to_owned())]));
     assert_eq!(chunks[6].end, None);
     // keys added after planning, below the first bound and above the last, land in the open chunks
     f.client
@@ -207,7 +207,10 @@ async fn splits_a_composite_key_within_its_leading_column() {
 
     assert_eq!(chunks.len(), 4);
     assert_eq!(chunks[0].key, ["tenant", "code"]);
-    assert_eq!(chunks[1].start, Some(vec!["1".to_owned(), "c0031".to_owned()]));
+    assert_eq!(
+        chunks[1].start,
+        Some(vec![Some("1".to_owned()), Some("c0031".to_owned())])
+    );
     let mut batches = Vec::new();
     for chunk in chunks {
         batches.extend(f.read_chunk(chunk, 1000, MAX_BATCH_BYTES).await);
@@ -277,7 +280,7 @@ async fn reads_a_partitioned_table_one_leaf_partition_at_a_time_under_its_root()
             Some("public.tree_us")
         ]
     );
-    assert_eq!(chunks[3].start, Some(vec!["5".to_owned(), "eu".to_owned()]));
+    assert_eq!(chunks[3].start, Some(vec![Some("5".to_owned()), Some("eu".to_owned())]));
     assert_eq!(
         chunks[2].partition.as_ref().map(|partition| partition.bound.as_str()),
         Some("FOR VALUES IN ('eu')")
@@ -436,6 +439,29 @@ async fn fails_a_chunk_naming_a_partition_of_a_table_that_has_none() {
     assert!(err.contains("public.flat") && err.contains("partition"), "{err}");
 }
 
+#[tokio::test]
+async fn fails_a_chunk_whose_bound_holds_null() {
+    let f = Fixture::new("flat", &["CREATE TABLE flat (id int PRIMARY KEY)"]).await;
+    let [mut chunk] = f.plan("flat", 1000).await.try_into().unwrap();
+    chunk.start = Some(vec![None]);
+
+    let options = SnapshotOptions {
+        chunk,
+        batch_rows: 10,
+        batch_bytes: MAX_BATCH_BYTES,
+    };
+    let err = PostgresSnapshot::start(&f.connection, options)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        err.contains("public.flat") && err.contains("id") && err.contains("NULL"),
+        "{err}"
+    );
+}
+
 #[test]
 fn serializes_a_chunk_as_a_plain_value() {
     let chunk = SnapshotChunk {
@@ -446,7 +472,7 @@ fn serializes_a_chunk_as_a_plain_value() {
         }),
         key: vec!["id".to_owned(), "region".to_owned()],
         key_types: vec!["integer".to_owned(), "text".to_owned()],
-        start: Some(vec!["4".to_owned(), "eu".to_owned()]),
+        start: Some(vec![Some("4".to_owned()), Some("eu".to_owned())]),
         end: None,
     };
 
@@ -608,7 +634,7 @@ async fn plans_exact_multiples_and_single_row_chunks() {
     let ones = f.plan("exact", 1).await;
 
     assert_eq!(threes.len(), 2);
-    assert_eq!(threes[0].end, Some(vec!["4".to_owned()]));
+    assert_eq!(threes[0].end, Some(vec![Some("4".to_owned())]));
     assert_eq!(threes[1].end, None);
     assert_eq!(ones.len(), 6);
     for chunks in [threes, ones] {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use cdcx_core::{
     BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, SnapshotChunk,
     SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key, check_chunk_partition,
-    size_next_page,
+    require_key_values, size_next_page,
 };
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Value};
@@ -64,9 +64,12 @@ impl SnapshotSource for Planner<'_> {
         table: &TableRef,
         partition: Option<&str>,
         key: &[KeyColumn],
-        start: Option<&[String]>,
+        start: Option<&[Option<String>]>,
         rows: u64,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<Vec<Option<String>>>> {
+        let names: Vec<String> = key.iter().map(|column| column.name.clone()).collect();
+        let start = require_key_values(table, &names, start)?;
+        let start = start.as_deref();
         let query = format!(
             "SELECT {} FROM {}{} ORDER BY {} LIMIT 1 OFFSET {rows}",
             build_key_texts(key),
@@ -76,7 +79,11 @@ impl SnapshotSource for Planner<'_> {
         );
         let rows = query_rows(self.conn, &query).await?;
         rows.first()
-            .map(|row| (0..key.len()).map(|index| required(row, index, &query)).collect())
+            .map(|row| {
+                (0..key.len())
+                    .map(|index| required(row, index, &query).map(Some))
+                    .collect()
+            })
             .transpose()
     }
 }
@@ -312,6 +319,9 @@ pub struct MysqlSnapshot {
     conn: Option<Conn>,
     chunk: SnapshotChunk,
     relation: Option<Arc<Relation>>,
+    /// the chunk's bounds, which a MySQL key never holds NULL in
+    start: Option<Vec<String>>,
+    end: Option<Vec<String>>,
     /// key of the last row read, in text form; the next page starts after it
     after: Option<Vec<String>>,
     page_rows: usize,
@@ -327,6 +337,9 @@ impl MysqlSnapshot {
             bytes: options.batch_bytes,
         };
         limits.check()?;
+        let chunk = &options.chunk;
+        let start = require_key_values(&chunk.table, &chunk.key, chunk.start.as_deref())?;
+        let end = require_key_values(&chunk.table, &chunk.key, chunk.end.as_deref())?;
         let opts = parse_opts(connection)?;
         let mut conn = connect(&opts).await?;
         let checked = async {
@@ -345,6 +358,8 @@ impl MysqlSnapshot {
             conn: Some(conn),
             chunk: options.chunk,
             relation: None,
+            start,
+            end,
             after: None,
             page_rows: limits.rows,
             limits,
@@ -390,7 +405,7 @@ impl MysqlSnapshot {
         let limit = self.page_rows;
         let lower = match &self.after {
             Some(after) => Some((after.as_slice(), Bound::After)),
-            None => self.chunk.start.as_deref().map(|start| (start, Bound::AtOrAfter)),
+            None => self.start.as_deref().map(|start| (start, Bound::AtOrAfter)),
         };
         let columns = relation
             .columns
@@ -405,7 +420,7 @@ impl MysqlSnapshot {
                 &table,
                 self.chunk.partition.as_ref().map(|partition| partition.name.as_str())
             ),
-            build_range_filter(&key, lower, self.chunk.end.as_deref())?,
+            build_range_filter(&key, lower, self.end.as_deref())?,
             build_key_order(&key),
         );
         // the binary protocol, so values arrive typed as the binlog's do

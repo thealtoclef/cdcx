@@ -23,5 +23,5 @@ class SnapshotChunk(TypedDict):
     partition: SnapshotPartition | None
     key: list[str]
     key_types: list[str]
-    start: list[str] | None
-    end: list[str] | None
+    start: list[str | None] | None
+    end: list[str | None] | None

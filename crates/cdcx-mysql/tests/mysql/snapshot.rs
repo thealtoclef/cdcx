@@ -113,8 +113,8 @@ async fn reads_every_row_exactly_once_across_key_range_chunks() {
     let chunks = f.plan("chunked", 150).await;
     assert_eq!(chunks.len(), 7, "{chunks:?}");
     assert_eq!(chunks[0].start, None);
-    assert_eq!(chunks[0].end, Some(vec!["151".to_owned()]));
-    assert_eq!(chunks[1].start, Some(vec!["151".to_owned()]));
+    assert_eq!(chunks[0].end, Some(vec![Some("151".to_owned())]));
+    assert_eq!(chunks[1].start, Some(vec![Some("151".to_owned())]));
     assert_eq!(chunks[6].end, None);
     // keys added after planning, below the first bound and above the last, land in the open chunks
     f.execute(&insert_series("chunked", 200, "i + 1000, 'late'")).await;
@@ -164,7 +164,7 @@ async fn plans_exact_multiples_and_single_row_chunks() {
     let ones = f.plan("exact", 1).await;
 
     assert_eq!(threes.len(), 2);
-    assert_eq!(threes[0].end, Some(vec!["4".to_owned()]));
+    assert_eq!(threes[0].end, Some(vec![Some("4".to_owned())]));
     assert_eq!(threes[1].end, None);
     assert_eq!(ones.len(), 6);
     for chunks in [threes, ones] {
@@ -384,6 +384,20 @@ async fn start_err(f: &Fixture, chunk: SnapshotChunk) -> String {
 }
 
 #[tokio::test]
+async fn fails_a_chunk_whose_bound_holds_null() {
+    let f = Fixture::new(&["CREATE TABLE flat (id int PRIMARY KEY)"]).await;
+    let [mut chunk] = f.plan("flat", 1000).await.try_into().unwrap();
+    chunk.end = Some(vec![None]);
+
+    let err = start_err(&f, chunk).await;
+
+    assert!(
+        err.contains("flat") && err.contains("id") && err.contains("NULL"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn reads_a_partitioned_table_one_partition_at_a_time() {
     let f = Fixture::new(&[
         "CREATE TABLE ranged (id int PRIMARY KEY, label varchar(10)) PARTITION BY RANGE (id) \
@@ -409,7 +423,7 @@ async fn reads_a_partitioned_table_one_partition_at_a_time() {
             Some("pmax")
         ]
     );
-    assert_eq!(chunks[1].start, Some(vec!["5".to_owned()]));
+    assert_eq!(chunks[1].start, Some(vec![Some("5".to_owned())]));
     assert_eq!(chunks[3].start, None);
     let bounds: Vec<&str> = chunks
         .iter()

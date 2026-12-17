@@ -27,6 +27,6 @@ pub use position::Position;
 pub use relations::RelationMap;
 pub use snapshot::{
     KeyColumn, Page, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, check_chunk_key,
-    check_chunk_partition, plan_snapshot, size_next_page,
+    check_chunk_partition, plan_snapshot, require_key_values, size_next_page,
 };
 pub use types::ColumnType;

@@ -49,6 +49,9 @@ pub enum Error {
     #[error("Table {table} has no primary key, which a snapshot splits it by and a merge of its changes needs")]
     NoPrimaryKey { table: String },
 
+    #[error("Snapshot chunk bound of table {table} holds NULL in key column {column}, which is never NULL")]
+    NullKeyBound { table: String, column: String },
+
     #[error("Primary key of table {table} is ({current}) but the snapshot chunk was planned on ({planned})")]
     SnapshotKeyChanged {
         table: String,
