@@ -8,3 +8,4 @@ mod read;
 mod schema;
 mod snapshot;
 mod tls;
+mod xa;

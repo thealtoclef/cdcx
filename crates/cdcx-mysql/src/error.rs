@@ -97,26 +97,26 @@ pub enum Error {
     TableDropped { table: String, position: String },
 
     #[error(
-        "Table {table} changed in two-phase XA transaction {xid}, prepared at binlog position {position}; cdcx \
-         does not read two-phase XA transactions, whose rows the binlog writes when they are prepared and which a \
-         later XA COMMIT or XA ROLLBACK decides"
-    )]
-    XaTwoPhase {
-        table: String,
-        xid: String,
-        position: String,
-    },
-
-    #[error(
-        "XA transaction {xid}, started at binlog position {position}, holds more than batch_bytes ({batch_bytes}) \
-         of rows of the requested tables, which a read holds until the transaction's prepare event says it \
-         committed; raise batch_bytes"
+        "XA transaction {xid}, started at binlog position {position}, brings the rows of the requested tables that \
+         the read holds for XA transactions until they commit past batch_bytes ({batch_bytes}); raise batch_bytes"
     )]
     XaTooLarge {
         xid: String,
         position: String,
         batch_bytes: usize,
     },
+
+    #[error(
+        "XA COMMIT of transaction {xid} at binlog position {position} commits a transaction prepared before the \
+         read's start, and the binlog no longer holds the prepare, nor its rows; take a new snapshot"
+    )]
+    XaPrepareMissing { xid: String, position: String },
+
+    #[error(
+        "XA transaction {xid}, prepared at binlog position {position}, has no GTID, so a position by GTID set cannot \
+         hold the read back before it until it commits; read by file position"
+    )]
+    XaWithoutGtid { xid: String, position: String },
 
     #[error("Snapshot bound {value} of key column {column} is not a value of the column's type")]
     InvalidBound { column: String, value: String },

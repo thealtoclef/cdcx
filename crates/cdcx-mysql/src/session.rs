@@ -195,16 +195,18 @@ pub(crate) async fn check_server(conn: &mut Conn, kind: PositionKind) -> Result<
     Ok(())
 }
 
+/// The binlog files the server holds, oldest first.
+pub(crate) async fn read_binlog_files(conn: &mut Conn) -> Result<Vec<String>> {
+    const QUERY: &str = "SHOW BINARY LOGS";
+    let rows = query_rows(conn, QUERY).await?;
+    rows.iter().map(|row| required(row, 0, QUERY)).collect()
+}
+
 /// Fails if the binlog no longer holds the start position: MySQL purged it, so the changes after it are gone.
 pub(crate) async fn check_start_available(conn: &mut Conn, start: &MysqlPosition) -> Result<()> {
     match start {
         MysqlPosition::File(start) => {
-            const QUERY: &str = "SHOW BINARY LOGS";
-            let rows = query_rows(conn, QUERY).await?;
-            let files = rows
-                .iter()
-                .map(|row| required(row, 0, QUERY))
-                .collect::<Result<Vec<_>>>()?;
+            let files = read_binlog_files(conn).await?;
             match files.contains(&start.file) {
                 true => Ok(()),
                 false => Err(Error::StartPurged {

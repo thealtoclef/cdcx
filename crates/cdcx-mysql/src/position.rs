@@ -183,7 +183,10 @@ impl GtidSet {
 }
 
 /// The source and number of the transaction a GTID event starts.
-pub(crate) fn gtid_of(event: &GtidEvent) -> ((String, String), u64) {
+/// A transaction's GTID, as its source (server uuid and tag) and number.
+pub(crate) type Gtid = ((String, String), u64);
+
+pub(crate) fn gtid_of(event: &GtidEvent) -> Gtid {
     let uuid = format_uuid(&event.sid());
     let tag = event.tag().map(|tag| tag.as_str().to_owned()).unwrap_or_default();
     ((uuid, tag), event.gno())

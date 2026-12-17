@@ -14,13 +14,16 @@ use mysql_common::collations::{Collation, CollationId};
 
 use crate::ddl::{ColumnChange, Ddl, is_statement_change, parse_ddl};
 use crate::history::{TableHistory, TableState};
-use crate::position::{BinlogFile, MysqlPosition, PositionKind, gtid_of};
+use crate::position::{BinlogFile, Gtid, GtidSet, MysqlPosition, PositionKind, gtid_of};
 use crate::session::{
-    check_server, check_start_available, connect, disconnect, parse_opts, read_position, read_relations, read_status,
+    check_server, check_start_available, connect, disconnect, parse_opts, read_binlog_files, read_position,
+    read_relations, read_status,
 };
 use crate::table::{Relation, TableBuffer};
 use crate::types::{Cell, MysqlType, row_size};
-use crate::xa::read_xa_prepare;
+use crate::xa::{
+    TransactionAt, XaEvent, XaStatement, XaStep, match_commits, read_xa_prepare, read_xa_statement, take_prepares,
+};
 use crate::{Error, LOG_TARGET, Result};
 
 /// How long the binlog stream may stay silent before the read fails. A read ends at the end of the binlog, which
@@ -33,7 +36,9 @@ const NANOS_PER_MICRO: i64 = 1_000;
 pub struct ReadOptions {
     /// the tables to read, each as its database and name
     pub tables: Vec<TableRef>,
-    /// resume position: transactions before it are not read again
+    /// where the read begins, a position a read returned or one read from the server: it yields the transactions
+    /// after it, or not in it for a GTID set, and reads from before it an XA transaction prepared before it and
+    /// committed after it
     pub start: MysqlPosition,
     /// the read ends once every transaction before it was read; the same kind as `start`
     pub stop: MysqlPosition,
@@ -79,8 +84,13 @@ pub struct MysqlReader {
     /// whether the transaction began with a `BEGIN` or `XA START` query, which an XID event, a `COMMIT` or
     /// `ROLLBACK` query, or an XA prepare ends; a DDL statement is a transaction of its own, without either
     in_begin: bool,
-    /// the rows of the XA transaction the read is in, held until its prepare event says whether it committed
+    /// the rows of the XA transaction the read is in, held until its prepare event: committed there in one phase,
+    /// kept as prepared otherwise
     xa: Option<XaRows>,
+    /// the two-phase XA transactions prepared and not yet decided, in binlog order
+    prepared: Vec<Prepared>,
+    /// the memory the rows of `prepared` take
+    prepared_bytes: usize,
     buffers: BTreeMap<TableRef, Buffered>,
     buffered_rows: usize,
     buffered_bytes: usize,
@@ -88,7 +98,7 @@ pub struct MysqlReader {
     transaction: Option<Transaction>,
     /// the binlog file the stream is in
     file: String,
-    /// where the read resumes: after the last transaction it read
+    /// after the last transaction the read finished; the read resumes there, or before an undecided XA prepare
     position: MysqlPosition,
     /// how many transactions the read committed, which orders resume positions within the read
     commits: u64,
@@ -106,18 +116,25 @@ struct Buffered {
     rows: TableBuffer,
 }
 
-/// The rows of requested tables an XA transaction changed, held in binlog order until its prepare event.
+/// The rows of requested tables an XA transaction changed, held in binlog order until it commits: at its prepare
+/// event when it commits in one phase, at its `XA COMMIT` otherwise.
 struct XaRows {
-    /// where the transaction's `XA START` is, to name it before its prepare event names its XID
+    xid: String,
+    /// where the transaction's `XA START` is
     started: String,
     /// each requested table the transaction changed, with its columns then, in the order of its first row
     tables: Vec<(TableRef, Arc<Relation>)>,
     rows: Vec<HeldRow>,
     /// the memory the held rows take, values and their bookkeeping
     bytes: usize,
-    /// the first table of a transaction whose rows passed `batch_bytes`: it holds them no more, and fails at its
-    /// prepare event, as too large when it committed in one phase, as two-phase otherwise
-    overflowed: Option<TableRef>,
+}
+
+/// A two-phase XA transaction the read saw prepared and not yet decided.
+struct Prepared {
+    rows: XaRows,
+    /// where its prepare's transaction begins, which a read by file position resumes from to read it again, and
+    /// its GTID, which a position by GTID set leaves out so the next read receives it again
+    at: TransactionAt,
 }
 
 struct HeldRow {
@@ -130,8 +147,10 @@ struct HeldRow {
 
 #[derive(Debug, Clone)]
 struct Transaction {
+    /// where its GTID event begins
+    begin: BinlogFile,
     commit_timestamp_nanos: i64,
-    gtid: Option<((String, String), u64)>,
+    gtid: Option<Gtid>,
 }
 
 impl MysqlReader {
@@ -160,7 +179,24 @@ impl MysqlReader {
         disconnect(conn).await;
         let catalog = checked?;
 
-        let ddl = scan_ddl(&opts, &options, &catalog.after).await?;
+        // a start covers every XA transaction prepared before it and committed after it: a start the read did not
+        // return, such as one read from the server while a transaction was prepared, is moved before such prepares
+        let mut start = options.start.clone();
+        let ddl = loop {
+            let scanned = scan_ddl(&opts, options.server_id, &start, &catalog.after).await?;
+            if scanned.prepares.is_empty() && scanned.lone_commits.is_empty() {
+                break scanned.ddl;
+            }
+            let prepares = locate_prepares(&opts, options.server_id, &start, &scanned).await?;
+            let count = prepares.len();
+            start = cover_prepares(&start, prepares)?;
+            tracing::info!(
+                target: LOG_TARGET,
+                from = %start,
+                prepares = count,
+                "Reading from before XA transactions prepared before the start and committed after it"
+            );
+        };
         // a DDL the server wrote while the catalog was read may or may not show in it, so it cannot be undone
         if let Some((_, position, _)) = ddl.iter().find(|(at, ..)| *at > catalog.before_key) {
             return Err(Error::CatalogRaced {
@@ -189,7 +225,7 @@ impl MysqlReader {
             });
         }
 
-        let (stream, file) = open_stream(&opts, options.server_id, &options.start).await?;
+        let (stream, file) = open_stream(&opts, options.server_id, &start).await?;
         tracing::info!(
             target: LOG_TARGET,
             start = %options.start,
@@ -200,13 +236,15 @@ impl MysqlReader {
         );
         Ok(Self {
             stream: Some(stream),
-            position: options.start.clone(),
+            position: start,
             options,
             histories,
             ddl_positions,
             table_ids: HashMap::new(),
             in_begin: false,
             xa: None,
+            prepared: Vec::new(),
+            prepared_bytes: 0,
             buffers: BTreeMap::new(),
             buffered_rows: 0,
             buffered_bytes: 0,
@@ -221,9 +259,10 @@ impl MysqlReader {
         })
     }
 
-    /// The position to resume from: every transaction before it was yielded.
+    /// The position to resume from: a read from it yields every row this one has not. While an XA transaction is
+    /// prepared and not yet decided it is before the prepare, so a read from it receives the transaction again.
     pub fn position(&self) -> MysqlPosition {
-        self.position.clone()
+        self.resume()
     }
 
     async fn read_next_batch(&mut self) -> Result<Option<ChangeBatch<MysqlPosition>>> {
@@ -282,17 +321,11 @@ impl MysqlReader {
             EventData::QueryEvent(query) => {
                 let sql = query.query();
                 let upper = sql.trim_start().to_ascii_uppercase();
+                let xa = read_xa_statement(&sql);
                 if sql.eq_ignore_ascii_case("BEGIN") {
                     self.in_begin = true;
-                } else if upper.starts_with("XA START") {
-                    self.in_begin = true;
-                    self.xa = Some(XaRows {
-                        started: self.begin_of(&header).to_string(),
-                        tables: Vec::new(),
-                        rows: Vec::new(),
-                        bytes: 0,
-                        overflowed: None,
-                    });
+                } else if let Some((statement, xid)) = xa {
+                    self.handle_xa_statement(&header, statement, xid)?;
                 } else if upper.starts_with("XA END") {
                     // the transaction ends at its prepare event
                 } else if sql.eq_ignore_ascii_case("COMMIT") || sql.eq_ignore_ascii_case("ROLLBACK") {
@@ -340,12 +373,7 @@ impl MysqlReader {
     }
 
     /// Starts the transaction a GTID event opens, or ends the read at it when it is past the stop.
-    fn begin_transaction(
-        &mut self,
-        header: &BinlogEventHeader,
-        event: &GtidEvent,
-        gtid: Option<((String, String), u64)>,
-    ) -> Result<()> {
+    fn begin_transaction(&mut self, header: &BinlogEventHeader, event: &GtidEvent, gtid: Option<Gtid>) -> Result<()> {
         let begin = self.begin_of(header);
         if self.reached_stop(&begin, gtid.as_ref()) {
             return self.stop();
@@ -353,6 +381,7 @@ impl MysqlReader {
         let micros = i64::try_from(event.immediate_commit_timestamp())
             .map_err(|_| self.protocol(header.log_pos(), "commit timestamp out of range".to_owned()))?;
         self.transaction = Some(Transaction {
+            begin,
             commit_timestamp_nanos: micros.saturating_mul(NANOS_PER_MICRO),
             gtid,
         });
@@ -360,7 +389,7 @@ impl MysqlReader {
     }
 
     /// Whether a transaction starting at `begin`, with `gtid`, is past the stop.
-    fn reached_stop(&self, begin: &BinlogFile, gtid: Option<&((String, String), u64)>) -> bool {
+    fn reached_stop(&self, begin: &BinlogFile, gtid: Option<&Gtid>) -> bool {
         match &self.options.stop {
             MysqlPosition::File(stop) => begin.partial_cmp(stop).is_some_and(|order| order.is_ge()),
             MysqlPosition::Gtid(stop) => gtid.is_some_and(|(source, number)| !stop.contains(source, *number)),
@@ -375,54 +404,136 @@ impl MysqlReader {
         }
     }
 
+    /// Opens an XA transaction at its `XA START`, or decides a prepared one at its `XA COMMIT` or `XA ROLLBACK`,
+    /// each a transaction of its own.
+    fn handle_xa_statement(&mut self, header: &BinlogEventHeader, statement: XaStatement, xid: String) -> Result<()> {
+        match statement {
+            XaStatement::Start => {
+                self.in_begin = true;
+                self.xa = Some(XaRows {
+                    xid,
+                    started: self.begin_of(header).to_string(),
+                    tables: Vec::new(),
+                    rows: Vec::new(),
+                    bytes: 0,
+                });
+                return Ok(());
+            }
+            XaStatement::Commit => {
+                // a start covers every transaction prepared before it and committed after it, so the read saw the
+                // prepare
+                let index = self
+                    .prepared
+                    .iter()
+                    .position(|prepared| prepared.rows.xid == xid)
+                    .ok_or_else(|| Error::XaPrepareMissing {
+                        xid: xid.clone(),
+                        position: self.begin_of(header).to_string(),
+                    })?;
+                // the position covers the prepare until the commit ends: a batch flushed among its rows resumes
+                // before it
+                let rows = std::mem::take(&mut self.prepared[index].rows.rows);
+                let tables = self.prepared[index].rows.tables.clone();
+                self.commit_xa_rows(header, &tables, rows)?;
+                self.forget_prepared(index);
+            }
+            XaStatement::Rollback => {
+                // a rollback of a transaction prepared before the start drops rows the read never held
+                if let Some(index) = self.prepared.iter().position(|prepared| prepared.rows.xid == xid) {
+                    self.forget_prepared(index);
+                }
+            }
+        }
+        self.commit(header.log_pos());
+        Ok(())
+    }
+
     /// Ends an XA transaction at its prepare event. One that committed in one phase commits its rows here, as an
-    /// XID event would. A two-phase one is only prepared: a later statement decides it, maybe past the stop, so its
-    /// rows of a requested table fail the read, while one of other tables ends here, its decision a statement of
-    /// its own.
+    /// XID event would. A two-phase one is only prepared: its rows wait for its `XA COMMIT`, maybe in a later read,
+    /// and until it is decided the read's position covers its prepare. One of other tables is held too, so a
+    /// position never passes a prepare whose commit a later read would meet without it.
     fn prepare_xa(&mut self, header: &BinlogEventHeader, body: &[u8]) -> Result<()> {
         let prepare = read_xa_prepare(body).map_err(|message| self.protocol(header.log_pos(), message))?;
         let xa = self
             .xa
             .take()
             .ok_or_else(|| self.protocol(header.log_pos(), "an XA prepare event without its XA START".to_owned()))?;
-        let changed = xa
-            .overflowed
-            .clone()
-            .or_else(|| xa.tables.first().map(|(table, _)| table.clone()));
-        if let Some(table) = changed
-            && !prepare.one_phase
-        {
-            return Err(Error::XaTwoPhase {
-                table: table.to_string(),
-                xid: prepare.xid,
-                position: self.begin_of(header).to_string(),
+        if xa.xid != prepare.xid {
+            return Err(self.protocol(
+                header.log_pos(),
+                format!("an XA prepare event of {} in transaction {}", prepare.xid, xa.xid),
+            ));
+        }
+        if prepare.one_phase {
+            self.commit_xa_rows(header, &xa.tables, xa.rows)?;
+        } else {
+            if self.prepared.iter().any(|prepared| prepared.rows.xid == xa.xid) {
+                return Err(self.protocol(header.log_pos(), format!("XA transaction {} prepared twice", xa.xid)));
+            }
+            let transaction = self.transaction.as_ref().ok_or_else(|| {
+                self.protocol(header.log_pos(), "an XA prepare event outside a transaction".to_owned())
+            })?;
+            if self.position.kind() == PositionKind::Gtid && transaction.gtid.is_none() {
+                return Err(Error::XaWithoutGtid {
+                    xid: xa.xid,
+                    position: transaction.begin.to_string(),
+                });
+            }
+            self.prepared_bytes += xa.bytes;
+            self.prepared.push(Prepared {
+                at: (transaction.begin.clone(), transaction.gtid.clone()),
+                rows: xa,
             });
         }
-        if xa.overflowed.is_some() {
-            return Err(Error::XaTooLarge {
-                xid: prepare.xid,
-                position: xa.started,
-                batch_bytes: self.options.batch_bytes,
-            });
-        }
+        self.commit(header.log_pos());
+        Ok(())
+    }
+
+    /// Yields an XA transaction's rows as committed by the transaction now ending: its prepare event in one phase,
+    /// its `XA COMMIT` otherwise. They keep the positions they were written at, before rows of other transactions
+    /// the read already yielded: the prepared transaction held its rows' locks until its commit, so no row of
+    /// those changed the same keys.
+    fn commit_xa_rows(
+        &mut self,
+        header: &BinlogEventHeader,
+        tables: &[(TableRef, Arc<Relation>)],
+        rows: Vec<HeldRow>,
+    ) -> Result<()> {
         let commit_timestamp_nanos = self
             .transaction
             .as_ref()
             .map(|transaction| transaction.commit_timestamp_nanos)
-            .ok_or_else(|| self.protocol(header.log_pos(), "an XA prepare event outside a transaction".to_owned()))?;
-        for held in xa.rows {
-            let (table, relation) = &xa.tables[held.table];
+            .ok_or_else(|| self.protocol(header.log_pos(), "an XA commit outside a transaction".to_owned()))?;
+        for held in rows {
+            let (table, relation) = tables
+                .get(held.table)
+                .cloned()
+                .ok_or_else(|| self.protocol(header.log_pos(), "an XA row of no table".to_owned()))?;
             self.append(
-                table,
-                relation,
+                &table,
+                &relation,
                 held.operation,
                 commit_timestamp_nanos,
                 held.position,
                 held.row,
             )?;
         }
-        self.commit(header.log_pos());
         Ok(())
+    }
+
+    /// The position a read resumes from: after the last transaction the read finished, and before every XA
+    /// transaction prepared and not yet decided, so the next read receives it again. By GTID set it leaves out
+    /// each one's prepare; by file position it goes back to the earliest, and the next read reads again the
+    /// transactions after it.
+    fn resume(&self) -> MysqlPosition {
+        // each prepare is before the position, as its transaction ended, and has a GTID when the read is by GTID set
+        cover(&self.position, self.prepared.iter().map(|prepared| &prepared.at))
+    }
+
+    /// Forgets a prepared transaction once it is decided.
+    fn forget_prepared(&mut self, index: usize) {
+        let prepared = self.prepared.remove(index);
+        self.prepared_bytes -= prepared.rows.bytes;
     }
 
     fn commit(&mut self, log_pos: u32) {
@@ -568,7 +679,7 @@ impl MysqlReader {
         }
         tracing::info!(
             target: LOG_TARGET,
-            position = %self.position,
+            position = %self.resume(),
             batches = self.tally.batches(),
             rows = self.tally.rows(),
             bytes = self.tally.bytes(),
@@ -643,7 +754,15 @@ impl MysqlReader {
             }
         }
         if let Some(xa) = &mut self.xa {
-            hold_xa_rows(xa, &table, &relation, row_position, changes, self.options.batch_bytes);
+            hold_xa_rows(
+                xa,
+                self.prepared_bytes,
+                &table,
+                &relation,
+                row_position,
+                changes,
+                self.options.batch_bytes,
+            )?;
             return Ok(());
         }
         for (operation, row) in changes {
@@ -711,7 +830,7 @@ impl MysqlReader {
         {
             self.flush_table(table)?;
         }
-        let resume = (self.commits, self.position.clone());
+        let resume = (self.commits, self.resume());
         let buffer = &mut self
             .buffers
             .entry(table.clone())
@@ -735,11 +854,12 @@ impl MysqlReader {
         if let Some(buffered) = self.buffers.remove(table) {
             self.buffered_rows -= buffered.rows.len();
             self.buffered_bytes -= buffered.rows.bytes();
+            let current = self.resume();
             let resume = self
                 .buffers
                 .values()
                 .map(|other| &other.resume)
-                .fold((self.commits, &self.position), |earliest, (commits, position)| {
+                .fold((self.commits, &current), |earliest, (commits, position)| {
                     match *commits < earliest.0 {
                         true => (*commits, position),
                         false => earliest,
@@ -757,7 +877,7 @@ impl MysqlReader {
     /// for the last.
     fn flush_all(&mut self) -> Result<()> {
         let buffered: Vec<Buffered> = std::mem::take(&mut self.buffers).into_values().collect();
-        let mut resume = (self.commits, self.position.clone());
+        let mut resume = (self.commits, self.resume());
         let mut batches = Vec::with_capacity(buffered.len());
         for buffered in buffered.into_iter().rev() {
             batches.push(buffered.rows.finish(resume.1.clone())?);
@@ -906,19 +1026,17 @@ async fn open_stream(
     Ok((stream, file))
 }
 
-/// Holds an XA transaction's rows until its prepare event. Past `batch_bytes`, which caps what a read holds as it
-/// caps a batch, the transaction drops them and holds no more: it cannot be read, whether it committed or not.
+/// Holds an XA transaction's rows until it commits. `batch_bytes` caps what a read holds as it caps a batch: past
+/// it, counting the rows held for transactions prepared and not yet decided, the read fails.
 fn hold_xa_rows(
     xa: &mut XaRows,
+    held_elsewhere: usize,
     table: &TableRef,
     relation: &Arc<Relation>,
     position: u64,
     changes: Vec<(Operation, Vec<Option<Cell>>)>,
     batch_bytes: usize,
-) {
-    if xa.overflowed.is_some() {
-        return;
-    }
+) -> Result<()> {
     let index = match xa.tables.iter().position(|(held, _)| held == table) {
         Some(index) => index,
         None => {
@@ -935,11 +1053,14 @@ fn hold_xa_rows(
             row,
         });
     }
-    if xa.bytes > batch_bytes {
-        xa.overflowed = Some(table.clone());
-        xa.tables = Vec::new();
-        xa.rows = Vec::new();
+    if xa.bytes + held_elsewhere > batch_bytes {
+        return Err(Error::XaTooLarge {
+            xid: xa.xid.clone(),
+            position: xa.started.clone(),
+            batch_bytes,
+        });
     }
+    Ok(())
 }
 
 /// Where a binlog file's first event begins, after its 4-byte magic number.
@@ -948,51 +1069,188 @@ const FILE_START: u64 = 4;
 /// A table DDL statement, with its position as a number and in the binlog.
 type PositionedDdl = (u64, BinlogFile, Ddl);
 
-/// The table DDL from the read's start to `end`. The read names a row's columns by undoing, from the catalog, the
-/// DDL after it, so it needs every DDL before it decodes the first row: the binlog is streamed once for them,
-/// reading no row.
+/// What the read's pass over the binlog for DDL found.
+struct ScannedDdl {
+    ddl: Vec<PositionedDdl>,
+    /// the prepares, in regions a GTID dump skipped, of `XA COMMIT`s the read receives, by XID
+    prepares: Vec<(String, TransactionAt)>,
+    /// each `XA COMMIT` whose prepare is before everything the pass saw, with where the commit begins
+    lone_commits: Vec<(String, BinlogFile)>,
+    /// where the first transaction the dump sent begins
+    first_sent: Option<BinlogFile>,
+}
+
+/// The table DDL from `start` to `end`. The read names a row's columns by undoing, from the catalog, the DDL after
+/// it, so it needs every DDL before it decodes the first row: the binlog is streamed once for them, reading no row.
 ///
 /// A GTID start may hold transactions written after ones it lacks, as a start with a gap does. The dump skips
 /// them, and with them any DDL they hold that rows the read yields precede, so each region the dump skipped after
 /// the first transaction it sent is read again by file position, for its DDL only.
-async fn scan_ddl(opts: &mysql_async::Opts, options: &ReadOptions, end: &BinlogFile) -> Result<Vec<PositionedDdl>> {
+async fn scan_ddl(
+    opts: &mysql_async::Opts,
+    server_id: u32,
+    start: &MysqlPosition,
+    end: &BinlogFile,
+) -> Result<ScannedDdl> {
     let end_key = end.as_u64()?;
-    let scan = scan_stream(opts, options.server_id, &options.start, end_key).await?;
+    let scan = scan_stream(opts, server_id, start, end_key, true).await?;
     let mut ddl = scan.ddl;
+    let mut skipped_xa = Vec::new();
     for (from, to) in scan.skipped {
         let to_key = to.as_u64()?.min(end_key);
         if from.as_u64()? < to_key {
-            ddl.extend(
-                scan_stream(opts, options.server_id, &MysqlPosition::File(from), to_key)
-                    .await?
-                    .ddl,
-            );
+            let region = scan_stream(opts, server_id, &MysqlPosition::File(from), to_key, true).await?;
+            ddl.extend(region.ddl);
+            skipped_xa.extend(region.xa);
         }
     }
     ddl.sort_by_key(|(at, ..)| *at);
-    Ok(ddl)
+    let uncovered = match_commits(&scan.xa, &skipped_xa)?;
+    Ok(ScannedDdl {
+        ddl,
+        prepares: uncovered.prepares,
+        lone_commits: uncovered.lone,
+        first_sent: scan.first_sent,
+    })
 }
 
-/// What one pass over the binlog for DDL found.
+/// Where the transaction of each `XA COMMIT` the read receives without its prepare was prepared: in a region the
+/// dump skipped, or before the first transaction the read receives, in the binlog files before it, nearest first.
+/// A prepare the binlog no longer holds fails the read.
+async fn locate_prepares(
+    opts: &mysql_async::Opts,
+    server_id: u32,
+    start: &MysqlPosition,
+    scanned: &ScannedDdl,
+) -> Result<Vec<(String, TransactionAt)>> {
+    let mut found = scanned.prepares.clone();
+    let mut wanted = scanned.lone_commits.clone();
+    let Some(first) = wanted.first().cloned() else {
+        return Ok(found);
+    };
+    let missing = |(xid, commit): &(String, BinlogFile)| Error::XaPrepareMissing {
+        xid: xid.clone(),
+        position: commit.to_string(),
+    };
+    let anchor = match start {
+        MysqlPosition::File(start) => start.clone(),
+        MysqlPosition::Gtid(_) => scanned.first_sent.clone().ok_or_else(|| Error::Protocol {
+            position: first.1.to_string(),
+            message: "an XA COMMIT the dump sent before any transaction".to_owned(),
+        })?,
+    };
+    let mut conn = connect(opts).await?;
+    let files = read_binlog_files(&mut conn).await;
+    disconnect(conn).await;
+    let files = files?;
+    // the server purged the file since the read checked its start
+    let last = files
+        .iter()
+        .position(|file| *file == anchor.file)
+        .ok_or_else(|| missing(&first))?;
+    for index in (0..=last).rev() {
+        let bound = match files.get(index + 1) {
+            Some(next) if index < last => BinlogFile {
+                file: next.clone(),
+                offset: 0,
+            },
+            _ => anchor.clone(),
+        };
+        let region_start = MysqlPosition::File(BinlogFile {
+            file: files[index].clone(),
+            offset: FILE_START,
+        });
+        let region = scan_stream(opts, server_id, &region_start, bound.as_u64()?, false).await?;
+        take_prepares(&region.xa, &mut wanted, &mut found)?;
+        if wanted.is_empty() {
+            break;
+        }
+    }
+    match wanted.first() {
+        Some(commit) => Err(missing(commit)),
+        None => Ok(found),
+    }
+}
+
+/// A start before `start` that covers each prepare, all before it: by file position where the earliest begins, by
+/// GTID set `start` without their GTIDs.
+fn cover_prepares(start: &MysqlPosition, prepares: Vec<(String, TransactionAt)>) -> Result<MysqlPosition> {
+    let mut ordered = prepares
+        .into_iter()
+        .map(|(xid, at)| Ok((at.0.as_u64()?, xid, at)))
+        .collect::<Result<Vec<_>>>()?;
+    ordered.sort_by_key(|(key, ..)| *key);
+    if start.kind() == PositionKind::Gtid
+        && let Some((_, xid, (begin, _))) = ordered.iter().find(|(.., (_, gtid))| gtid.is_none())
+    {
+        return Err(Error::XaWithoutGtid {
+            xid: xid.clone(),
+            position: begin.to_string(),
+        });
+    }
+    let covered = cover(start, ordered.iter().map(|(.., at)| at));
+    match covered.partial_cmp(start) {
+        Some(order) if order.is_lt() => Ok(covered),
+        _ => Err(Error::Protocol {
+            position: start.to_string(),
+            message: "an XA transaction committed after the start was not prepared before it".to_owned(),
+        }),
+    }
+}
+
+/// `position` held back before each prepare, given in binlog order and each before it: by file position to where
+/// the first begins, by GTID set without their GTIDs.
+fn cover<'a>(position: &MysqlPosition, prepares: impl IntoIterator<Item = &'a TransactionAt>) -> MysqlPosition {
+    let mut prepares = prepares.into_iter().peekable();
+    let Some((first, _)) = prepares.peek().copied() else {
+        return position.clone();
+    };
+    match position {
+        MysqlPosition::File(_) => MysqlPosition::File(first.clone()),
+        MysqlPosition::Gtid(set) => {
+            let mut held = GtidSet::default();
+            for (source, number) in prepares.filter_map(|(_, gtid)| gtid.clone()) {
+                held.insert(source, number);
+            }
+            MysqlPosition::Gtid(set.difference(&held))
+        }
+    }
+}
+
+/// What one pass over the binlog found.
 struct DdlScan {
     ddl: Vec<PositionedDdl>,
     /// the regions of the binlog a GTID dump skipped after the first transaction it sent, from the end of the last
     /// event it sent to where it resumed, within one file
     skipped: Vec<(BinlogFile, BinlogFile)>,
+    first_sent: Option<BinlogFile>,
+    /// the two-phase prepares and the XA decisions the pass saw, in binlog order
+    xa: Vec<XaEvent>,
 }
 
-/// Streams the binlog from `start` up to `end_key` for its table DDL, and the regions a GTID dump skipped.
-async fn scan_stream(opts: &mysql_async::Opts, server_id: u32, start: &MysqlPosition, end_key: u64) -> Result<DdlScan> {
+/// Streams the binlog from `start` up to `end_key` for its table DDL when `collect_ddl`, its XA transactions, and
+/// the regions a GTID dump skipped.
+async fn scan_stream(
+    opts: &mysql_async::Opts,
+    server_id: u32,
+    start: &MysqlPosition,
+    end_key: u64,
+    collect_ddl: bool,
+) -> Result<DdlScan> {
     let (mut stream, mut file) = open_stream(opts, server_id, start).await?;
     let mut scan = DdlScan {
         ddl: Vec::new(),
         skipped: Vec::new(),
+        first_sent: None,
+        xa: Vec::new(),
     };
     // where the scan reached, to name in an error: the end of the last event it read
     let mut reached = start.to_string();
     // the end of the last event sent in the current file, once the dump sent a transaction: a dump by GTID set
     // sends a heartbeat where it resumes after skipping transactions the set holds
     let mut sent_end: Option<u64> = None;
+    // the transaction the stream is in
+    let mut transaction: Option<TransactionAt> = None;
     let scanned = async {
         while let Some(event) = tokio::time::timeout(INACTIVITY_TIMEOUT, stream.next())
             .await
@@ -1020,10 +1278,11 @@ async fn scan_stream(opts: &mysql_async::Opts, server_id: u32, start: &MysqlPosi
                 continue;
             }
             reached = format!("{file}:{log_pos}");
-            let data = event.read_data().map_err(|source| Error::Protocol {
+            let protocol = |message: String| Error::Protocol {
                 position: begin.to_string(),
-                message: source.to_string(),
-            })?;
+                message,
+            };
+            let data = event.read_data().map_err(|source| protocol(source.to_string()))?;
             // a heartbeat names where the dump resumes; another event begins where it resumes
             let resumed = match data {
                 Some(EventData::HeartbeatEvent) => log_pos,
@@ -1051,25 +1310,64 @@ async fn scan_stream(opts: &mysql_async::Opts, server_id: u32, start: &MysqlPosi
                     sent_end = sent_end.map(|_| FILE_START);
                     continue;
                 }
-                Some(EventData::GtidEvent(_) | EventData::AnonymousGtidEvent(_)) if sent_end.is_none() => {
-                    sent_end = Some(log_pos);
+                Some(EventData::GtidEvent(gtid)) => {
+                    scan.first_sent.get_or_insert_with(|| begin.clone());
+                    transaction = Some((begin.clone(), Some(gtid_of(&gtid))));
+                }
+                Some(EventData::AnonymousGtidEvent(_)) => {
+                    scan.first_sent.get_or_insert_with(|| begin.clone());
+                    transaction = Some((begin.clone(), None));
+                }
+                Some(EventData::XaPrepareLogEvent(body)) => {
+                    let prepare = read_xa_prepare(&body).map_err(protocol)?;
+                    if !prepare.one_phase {
+                        let at = transaction
+                            .clone()
+                            .ok_or_else(|| protocol("an XA prepare event outside a transaction".to_owned()))?;
+                        scan.xa.push(XaEvent {
+                            xid: prepare.xid,
+                            step: XaStep::Prepare,
+                            at,
+                        });
+                    }
                 }
                 Some(EventData::QueryEvent(query)) => {
-                    let statements = parse_ddl(&query.query(), &query.schema()).map_err(|message| Error::Ddl {
-                        position: begin.to_string(),
-                        message,
-                    })?;
-                    let at = begin.as_u64()?;
-                    scan.ddl.extend(
-                        statements
-                            .into_iter()
-                            .filter(|statement| !matches!(statement, Ddl::Truncate(_)))
-                            .map(|statement| (at, begin.clone(), statement)),
-                    );
+                    let sql = query.query();
+                    match read_xa_statement(&sql) {
+                        Some((statement @ (XaStatement::Commit | XaStatement::Rollback), xid)) => {
+                            let at = transaction
+                                .clone()
+                                .ok_or_else(|| protocol(format!("XA decision of {xid} outside a transaction")))?;
+                            let step = match statement {
+                                XaStatement::Commit => XaStep::Commit,
+                                _ => XaStep::Rollback,
+                            };
+                            scan.xa.push(XaEvent { xid, step, at });
+                        }
+                        Some((XaStatement::Start, _)) => {}
+                        None if collect_ddl => {
+                            let statements = parse_ddl(&sql, &query.schema()).map_err(|message| Error::Ddl {
+                                position: begin.to_string(),
+                                message,
+                            })?;
+                            let at = begin.as_u64()?;
+                            scan.ddl.extend(
+                                statements
+                                    .into_iter()
+                                    .filter(|statement| !matches!(statement, Ddl::Truncate(_)))
+                                    .map(|statement| (at, begin.clone(), statement)),
+                            );
+                        }
+                        None => {}
+                    }
                 }
                 _ => {}
             }
-            sent_end = sent_end.map(|_| log_pos);
+            if sent_end.is_none() && scan.first_sent.is_some() {
+                sent_end = Some(log_pos);
+            } else {
+                sent_end = sent_end.map(|_| log_pos);
+            }
         }
         Ok(())
     }
