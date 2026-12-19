@@ -1,15 +1,25 @@
 use cdcx::mysql::{
-    MysqlPosition, MysqlReader, MysqlSnapshot, PositionKind, PositionOptions, ReadOptions, SnapshotOptions,
-    current_position, plan_snapshot,
+    DiscoveryOptions, MysqlPosition, MysqlReader, MysqlSnapshot, PositionKind, PositionOptions, ReadOptions,
+    SnapshotOptions, current_position, discover_tables, plan_snapshot,
 };
 use cdcx::{MAX_BATCH_BYTES, SnapshotPlanOptions, TableRef};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
 
 use crate::glue::{
-    ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, change_item, next_batch, table_refs,
+    ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, DiscoveredTables, change_item,
+    discovered_tables, next_batch, table_refs,
 };
 use crate::{AsyncRuntime, CdcxError, to_py_err};
+
+/// Lists base tables and their missing-identity reasons without checking replication readiness.
+#[pyfunction]
+#[pyo3(signature = (*, connection, schema))]
+pub(crate) fn mysql_discover_tables(py: Python<'_>, connection: &str, schema: String) -> PyResult<DiscoveredTables> {
+    let runtime = AsyncRuntime::new()?;
+    let tables = runtime.run(py, discover_tables(connection, &DiscoveryOptions { schema }))?;
+    Ok(discovered_tables(tables))
+}
 
 #[pyfunction]
 #[pyo3(signature = (*, connection, kind))]

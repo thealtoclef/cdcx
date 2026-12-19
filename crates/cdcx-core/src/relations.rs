@@ -4,6 +4,14 @@ use std::sync::Arc;
 
 use crate::{Error, Result, TableRef};
 
+/// A table in the requested source and any table-level blocker discovery found.
+/// Discovery does not replace the checks at read time.
+#[derive(Debug, Clone)]
+pub struct DiscoveredTable {
+    pub table: TableRef,
+    pub rejection_reason: Option<String>,
+}
+
 /// The tables a change stream announced, by the engine's table id (a Postgres relation OID). A read resolves the requested tables to their ids when it starts and matches announcements by id, never
 /// by name: a stream replays changes under the name a table had when they were made, so a table renamed since
 /// still announces its old name, and a table dropped and recreated under the same name is another table.

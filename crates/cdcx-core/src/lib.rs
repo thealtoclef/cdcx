@@ -24,7 +24,7 @@ pub use change::{
 };
 pub use error::{Error, Result};
 pub use position::Position;
-pub use relations::RelationMap;
+pub use relations::{DiscoveredTable, RelationMap};
 pub use snapshot::{
     KeyColumn, Page, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, check_chunk_key,
     check_chunk_partition, count_partitions, plan_snapshot, require_key_values, size_next_page,

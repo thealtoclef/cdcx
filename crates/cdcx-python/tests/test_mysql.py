@@ -13,6 +13,58 @@ from conftest import Mysql, assert_parallel_chunks_equal_one_serial_read
 SERVER_ID = 4343
 
 
+def test_discovers_only_usable_identities(my: Mysql) -> None:
+    my.sql(
+        """CREATE DATABASE `discover'my`;
+        CREATE TABLE `discover'my`.plain (id int PRIMARY KEY);
+        CREATE TABLE `discover'my`.composite (a int NOT NULL, b int NOT NULL, UNIQUE (a, b));
+        CREATE TABLE `discover'my`.nullable (a int NOT NULL, b int, UNIQUE (a, b));
+        CREATE TABLE `discover'my`.prefixed (v varchar(20) NOT NULL, UNIQUE (v(5)));
+        CREATE TABLE `discover'my`.virtual_key (a int NOT NULL, b int AS (a + 1) VIRTUAL NOT NULL, UNIQUE (b));
+        CREATE TABLE `discover'my`.expression_key (a int NOT NULL, UNIQUE ((a + 1)));
+        CREATE TABLE `discover'my`.no_index (id int);
+        CREATE VIEW `discover'my`.ignored AS SELECT * FROM `discover'my`.plain;"""
+    )
+    schema = "discover'my"
+    tables = dict(mysql.discover_tables(connection=my.connection, schema=schema))
+    assert {table for table, reason in tables.items() if reason is None} == {(schema, "plain"), (schema, "composite")}
+    assert {table for table, reason in tables.items() if reason is not None} == {
+        (schema, "nullable"),
+        (schema, "prefixed"),
+        (schema, "virtual_key"),
+        (schema, "expression_key"),
+        (schema, "no_index"),
+    }
+    assert "unique index" in (tables[schema, "nullable"] or "")
+
+
+def test_discovers_identity_only_when_visible_metadata_is_conclusive(my: Mysql) -> None:
+    my.sql(
+        """CREATE DATABASE discovery_privileges;
+        CREATE USER 'discovery_limited'@'%' IDENTIFIED BY 'discovery-test';
+        CREATE TABLE discovery_privileges.visible_alternative (
+            id int NOT NULL UNIQUE, payload int NOT NULL UNIQUE
+        );
+        CREATE TABLE discovery_privileges.known_missing (id int NOT NULL, payload int, UNIQUE (id, payload));
+        GRANT SELECT (payload) ON discovery_privileges.visible_alternative TO 'discovery_limited'@'%';
+        GRANT SELECT (payload) ON discovery_privileges.known_missing TO 'discovery_limited'@'%';"""
+    )
+    host = my.connection.split("@", 1)[1].rsplit("/", 1)[0]
+    connection = f"mysql://discovery_limited:discovery-test@{host}/discovery_privileges"
+
+    schema = "discovery_privileges"
+    tables = dict(mysql.discover_tables(connection=connection, schema=schema))
+    assert tables[schema, "visible_alternative"] is None
+    assert "unique index" in (tables[schema, "known_missing"] or "")
+
+    my.sql(
+        """CREATE TABLE discovery_privileges.hidden_key (id int NOT NULL UNIQUE, payload int);
+        GRANT SELECT (payload) ON discovery_privileges.hidden_key TO 'discovery_limited'@'%';"""
+    )
+    with pytest.raises(cdcx.CdcxError, match=r"Cannot determine the row identity of discovery_privileges\.hidden_key"):
+        mysql.discover_tables(connection=connection, schema="discovery_privileges")
+
+
 def test_reads_changes_as_pyarrow_batches_and_chains_positions(my: Mysql) -> None:
     my.sql("CREATE TABLE py_basic (id int PRIMARY KEY, name varchar(10))")
     start = mysql.current_position(connection=my.connection, kind="file")

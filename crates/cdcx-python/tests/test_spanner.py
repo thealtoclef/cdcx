@@ -11,6 +11,48 @@ from cdcx import spanner
 from conftest import SPANNER_STREAM, Spanner, assert_parallel_chunks_equal_one_serial_read
 
 
+def test_discovers_only_watched_tables_and_reports_table_blockers(sp: Spanner) -> None:
+    sp.ddl(
+        "CREATE SCHEMA discovery",
+        "CREATE TABLE discovery.items (id INT64 NOT NULL) PRIMARY KEY (id)",
+        "CREATE TABLE discovery.partial (id INT64 NOT NULL, sent STRING(20), omitted STRING(20)) PRIMARY KEY (id)",
+        "CREATE TABLE discovery.single (payload STRING(20)) PRIMARY KEY ()",
+        "CREATE TABLE discovery.sharded (id INT64 NOT NULL, shard INT64 AS (MOD(id, 4)) STORED)"
+        " PRIMARY KEY (id, shard)",
+        "CREATE TABLE py_discovery_default (id INT64 NOT NULL) PRIMARY KEY (id)",
+        "CREATE TABLE py_discovery_unwatched (id INT64 NOT NULL) PRIMARY KEY (id)",
+        "CREATE VIEW discovery.ignored SQL SECURITY INVOKER AS SELECT i.id FROM discovery.items AS i",
+        "CREATE CHANGE STREAM discovery_selected"
+        " FOR discovery.items, discovery.partial(sent), discovery.single, discovery.sharded, py_discovery_default"
+        " OPTIONS (value_capture_type = 'NEW_ROW')",
+    )
+    tables = dict(spanner.discover_tables(connection=sp.connection, change_stream="discovery_selected"))
+
+    assert tables.keys() == {
+        ("", "py_discovery_default"),
+        ("discovery", "items"),
+        ("discovery", "partial"),
+        ("discovery", "single"),
+        ("discovery", "sharded"),
+    }
+    assert tables["", "py_discovery_default"] is None
+    assert tables["discovery", "items"] is None
+    assert "only some columns" in (tables["discovery", "partial"] or "")
+    assert "PRIMARY KEY ()" in (tables["discovery", "single"] or "")
+    assert "shard" in (tables["discovery", "sharded"] or "")
+
+    all_tables = dict(spanner.discover_tables(connection=sp.connection, change_stream=SPANNER_STREAM))
+    assert all_tables["discovery", "partial"] is None
+    assert all_tables["", "py_discovery_default"] is None
+    assert all_tables["", "py_discovery_unwatched"] is None
+    assert ("discovery", "ignored") not in all_tables
+
+
+def test_discovery_fails_for_a_missing_change_stream(sp: Spanner) -> None:
+    with pytest.raises(cdcx.CdcxError, match="Change stream discovery_missing does not exist"):
+        spanner.discover_tables(connection=sp.connection, change_stream="discovery_missing")
+
+
 def test_reads_changes_as_pyarrow_batches_and_chains_positions(sp: Spanner) -> None:
     sp.ddl("CREATE TABLE py_basic (id INT64 NOT NULL, name STRING(10)) PRIMARY KEY (id)")
     start = spanner.current_position(sp.connection)

@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cdcx_core::{Error as CoreError, KeyColumn, TableRef};
+use cdcx_core::{DiscoveredTable, Error as CoreError, KeyColumn, TableRef};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Row, Value};
 
@@ -259,7 +259,7 @@ pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Rel
         let name = required(row, 0, &query)?;
         let data_type = required(row, 1, &query)?;
         let column_type = required(row, 2, &query)?;
-        if required(row, 6, &query)?.contains("VIRTUAL GENERATED") {
+        if !is_stored(&required(row, 6, &query)?) {
             virtual_columns.insert(name.clone());
         }
         let charset = text(row, 3, &query)?;
@@ -315,6 +315,101 @@ pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Rel
 const IDENTITY: &str = "primary key, nor a unique index whose columns are all NOT NULL and whole, without a prefix, \
                         an expression or a virtual generated column";
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IdentityCandidate {
+    Rejected,
+    Unknown,
+    Usable,
+}
+
+fn identify_index_column(
+    index: &str,
+    unique: bool,
+    not_null: bool,
+    whole: bool,
+    stored: Option<bool>,
+) -> IdentityCandidate {
+    if index == "PRIMARY" {
+        return IdentityCandidate::Usable;
+    }
+    match (unique && not_null && whole, stored) {
+        (false, _) | (_, Some(false)) => IdentityCandidate::Rejected,
+        (true, None) => IdentityCandidate::Unknown,
+        (true, Some(true)) => IdentityCandidate::Usable,
+    }
+}
+
+fn is_stored(extra: &str) -> bool {
+    !extra.contains("VIRTUAL GENERATED")
+}
+
+/// The database whose base tables to discover.
+#[derive(Debug, Clone)]
+pub struct DiscoveryOptions {
+    pub schema: String,
+}
+
+/// Lists base tables in one database, reporting which lack a catalog row identity.
+/// This does not validate whether a table can be replicated. If hidden key metadata prevents determining a
+/// table's identity, discovery fails rather than reporting that the table lacks a key.
+pub async fn discover_tables(connection: &str, options: &DiscoveryOptions) -> Result<Vec<DiscoveredTable>> {
+    let opts = parse_opts(connection)?;
+    let mut conn = connect(&opts).await?;
+    let discovered = discover_schema(&mut conn, &options.schema).await;
+    disconnect(conn).await;
+    discovered
+}
+
+async fn discover_schema(conn: &mut Conn, schema: &str) -> Result<Vec<DiscoveredTable>> {
+    // discovery only asks if an index qualifies; reading the identity still needs SHOW INDEX's server order
+    const QUERY: &str = "SELECT t.TABLE_NAME, s.INDEX_NAME, s.NULLABLE, s.SUB_PART, s.EXPRESSION, c.EXTRA \
+         FROM information_schema.TABLES t \
+         LEFT JOIN information_schema.STATISTICS s ON s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME \
+           AND s.NON_UNIQUE = 0 \
+         LEFT JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = s.TABLE_SCHEMA AND c.TABLE_NAME = s.TABLE_NAME \
+           AND c.COLUMN_NAME = s.COLUMN_NAME \
+         WHERE t.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'BASE TABLE'";
+    let rows: Vec<Row> = conn.exec(QUERY, (schema,)).await.map_err(|source| Error::Mysql {
+        context: "reading table identities from the catalog".to_owned(),
+        source,
+    })?;
+    let mut tables = BTreeMap::<_, BTreeMap<_, IdentityCandidate>>::new();
+    for row in &rows {
+        let indexes = tables.entry(required(row, 0, QUERY)?).or_default();
+        if let Some(index) = text(row, 1, QUERY)? {
+            let not_null = required(row, 2, QUERY)?.is_empty();
+            let whole = text(row, 3, QUERY)?.is_none() && text(row, 4, QUERY)?.is_none();
+            // column grants can hide COLUMNS rows while leaving their indexes visible
+            let stored = text(row, 5, QUERY)?.as_deref().map(is_stored);
+            let candidate = identify_index_column(&index, true, not_null, whole, stored);
+            indexes
+                .entry(index)
+                .and_modify(|status| *status = (*status).min(candidate))
+                .or_insert(candidate);
+        }
+    }
+    // one rejected column disqualifies an index, but one usable index identifies a table
+    tables
+        .into_iter()
+        .map(|(name, indexes)| {
+            let rejection_reason = match indexes.into_values().max() {
+                Some(IdentityCandidate::Usable) => None,
+                Some(IdentityCandidate::Unknown) => {
+                    return Err(Error::IdentityMetadataHidden {
+                        schema: schema.to_owned(),
+                        table: name,
+                    });
+                }
+                Some(IdentityCandidate::Rejected) | None => Some(format!("No {IDENTITY}")),
+            };
+            Ok(DiscoveredTable {
+                table: TableRef::new(schema, name),
+                rejection_reason,
+            })
+        })
+        .collect()
+}
+
 /// The row identity's columns, in key order, and whether they are the primary key's: the primary key, or else the
 /// first unique index whose columns are all NOT NULL, whole and stored, which InnoDB clusters a table without a
 /// primary key on, and which the server then treats as its primary key; InnoDB never clusters on a virtual
@@ -338,8 +433,9 @@ async fn read_identity(
         let whole = text(row, 7, &query)?.is_none() && text(row, 14, &query)?.is_none();
         let stored = column.as_ref().is_some_and(|column| !virtual_columns.contains(column));
         // a primary key identifies a row whatever its columns, a prefix of one included, and InnoDB clusters on it
-        let identifies = index == "PRIMARY" || (unique && not_null && whole && stored);
-        let column = (column.unwrap_or_default(), identifies);
+        let column_identifies =
+            identify_index_column(&index, unique, not_null, whole, Some(stored)) == IdentityCandidate::Usable;
+        let column = (column.unwrap_or_default(), column_identifies);
         match indexes.last_mut() {
             Some((name, columns)) if *name == index => columns.push(column),
             _ => indexes.push((index, vec![column])),

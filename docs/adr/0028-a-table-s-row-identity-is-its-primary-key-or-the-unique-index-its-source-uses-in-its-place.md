@@ -34,6 +34,17 @@ nothing:
 
 This is not a fallback cdcx tries: it is the rule the source itself applies, and the catalog gives one answer.
 
+An optional, read-only `discover_tables` call lists the tables of a named Postgres publication, a named Spanner
+change stream, or a MySQL database. Postgres and Spanner include implicit membership when configured to capture
+all tables. Tables outside the named publication or stream are not returned. MySQL has no named equivalent;
+listing a table in its database does not guarantee that the server logs its changes.
+
+Each entry gives the schema and table name, and a reason if discovery finds a table-level blocker, such as a
+missing key or a change stream that watches only some columns. MySQL fails discovery if hidden key metadata
+prevents deciding whether an index qualifies. Discovery does not check source-wide replication settings or
+replace read-time validation. The caller chooses the tables to read and decides whether and when to take
+snapshots. A caller that already has an explicit list does not need discovery.
+
 A table without one is rejected, with an error naming what its source would accept. Its updates and deletes cannot
 be applied to one row; two equal rows cannot be told apart, so a hash of the row as its key collapses real
 duplicates; and its snapshot has no range to walk: a MySQL table without such a key is clustered on a hidden row

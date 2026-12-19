@@ -1,13 +1,12 @@
-//! What reads and snapshots query from the database's `INFORMATION_SCHEMA`: the dialect and change stream checks,
-//! a table's columns, and its primary key with the types a key range needs.
+//! What cdcx queries from `INFORMATION_SCHEMA`: change stream membership and settings, table columns and keys.
 
-use cdcx_core::{KeyColumn, TableRef};
+use cdcx_core::{DiscoveredTable, KeyColumn, TableRef};
 use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::result::Row;
 use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::value::Value;
 
-use crate::session::{query_rows, unexpected};
+use crate::session::{Connection, connect, query_rows, unexpected};
 use crate::types::SpannerType;
 use crate::{Error, Result};
 
@@ -17,6 +16,7 @@ const FULL_ROW_CAPTURE_TYPES: [&str; 2] = ["NEW_ROW", "NEW_ROW_AND_OLD_VALUES"];
 const NOT_NULL: &str = " NOT NULL";
 /// What a descending key column adds to its type, which decides the order of the key's index.
 const DESCENDING: &str = " DESC";
+const IDENTITY: &str = "primary key column, as it is declared with PRIMARY KEY ()";
 
 fn cell(row: &Row, index: usize, context: &str) -> Result<Option<String>> {
     let value = row
@@ -124,16 +124,18 @@ pub(crate) async fn check_change_stream(client: &DatabaseClient, name: &str, tab
                     message: format!("it does not watch table {table}"),
                 });
             }
-            Some((_, false)) => {
-                return Err(Error::ChangeStreamOptions {
-                    name: name.to_owned(),
-                    message: format!("it watches only some columns of table {table}; watch all of them"),
-                });
-            }
+            Some((_, false)) => return Err(partial_columns(name, table)),
             Some((_, true)) => {}
         }
     }
     Ok(())
+}
+
+fn partial_columns(name: &str, table: &TableRef) -> Error {
+    Error::ChangeStreamOptions {
+        name: name.to_owned(),
+        message: format!("it watches only some columns of table {table}; watch all of them"),
+    }
 }
 
 fn check_options(name: &str, options: &[(String, String)]) -> Result<()> {
@@ -169,6 +171,87 @@ fn check_options(name: &str, options: &[(String, String)]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The change stream whose tables to discover.
+#[derive(Debug, Clone)]
+pub struct DiscoveryOptions {
+    pub change_stream: String,
+}
+
+/// Lists a change stream's tables and reports table-level blockers, without reading the stream or checking
+/// its capture settings.
+pub async fn discover_tables(connection: &Connection, options: &DiscoveryOptions) -> Result<Vec<DiscoveredTable>> {
+    let client = connect(connection).await?;
+    check_dialect(&client, &connection.database).await?;
+    discover_stream(&client, &options.change_stream).await
+}
+
+async fn discover_stream(client: &DatabaseClient, name: &str) -> Result<Vec<DiscoveredTable>> {
+    // the catalog omits implicit membership from CHANGE_STREAM_TABLES for a stream that watches all tables
+    const QUERY: &str = "WITH stream AS ( \
+         SELECT `ALL` AS watches_all FROM INFORMATION_SCHEMA.CHANGE_STREAMS WHERE CHANGE_STREAM_NAME = @name \
+         ), tracked AS ( \
+           SELECT t.TABLE_SCHEMA, t.TABLE_NAME, TRUE AS ALL_COLUMNS \
+           FROM stream s CROSS JOIN INFORMATION_SCHEMA.TABLES t \
+           WHERE s.watches_all AND t.TABLE_TYPE = 'BASE TABLE' \
+             AND UPPER(t.TABLE_SCHEMA) NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS') \
+           UNION ALL \
+           SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.ALL_COLUMNS \
+           FROM stream s CROSS JOIN INFORMATION_SCHEMA.CHANGE_STREAM_TABLES t \
+           WHERE NOT s.watches_all AND t.CHANGE_STREAM_NAME = @name \
+         ) \
+         SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.ALL_COLUMNS, COUNT(k.COLUMN_NAME) > 0, \
+           MIN(IF(c.IS_GENERATED != 'NEVER', k.COLUMN_NAME, NULL)), \
+           COUNT(k.COLUMN_NAME) = COUNT(c.IS_GENERATED) \
+         FROM stream s LEFT JOIN tracked t ON TRUE \
+         LEFT JOIN INFORMATION_SCHEMA.INDEX_COLUMNS k ON k.TABLE_SCHEMA = t.TABLE_SCHEMA \
+           AND k.TABLE_NAME = t.TABLE_NAME AND k.INDEX_TYPE = 'PRIMARY_KEY' \
+         LEFT JOIN INFORMATION_SCHEMA.COLUMNS c ON c.TABLE_SCHEMA = k.TABLE_SCHEMA \
+           AND c.TABLE_NAME = k.TABLE_NAME AND c.COLUMN_NAME = k.COLUMN_NAME \
+         GROUP BY t.TABLE_SCHEMA, t.TABLE_NAME, t.ALL_COLUMNS ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME";
+    let context = "discovering change stream tables";
+    let rows = query_rows(
+        client,
+        Statement::builder(QUERY).add_param("name", name).build(),
+        context,
+    )
+    .await?;
+    if rows.is_empty() {
+        return Err(Error::ChangeStreamNotFound { name: name.to_owned() });
+    }
+    let mut tables = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let Some(table) = cell(row, 1, context)? else {
+            continue;
+        };
+        let table = TableRef::new(cell(row, 0, context)?.unwrap_or_default(), table);
+        let rejection_reason = if required(row, 2, context)? == "false" {
+            Some(partial_columns(name, &table).to_string())
+        } else if required(row, 3, context)? == "false" {
+            Some(format!("No {IDENTITY}"))
+        } else if let Some(column) = cell(row, 4, context)? {
+            Some(
+                Error::KeyGenerated {
+                    table: table.to_string(),
+                    column,
+                }
+                .to_string(),
+            )
+        } else if required(row, 5, context)? == "false" {
+            return Err(unexpected(
+                context,
+                format!("key column metadata is not visible for table {table}"),
+            ));
+        } else {
+            None
+        };
+        tables.push(DiscoveredTable {
+            table,
+            rejection_reason,
+        });
+    }
+    Ok(tables)
 }
 
 /// The names of the columns a change stream records, in table order: every column but the generated ones, which
@@ -223,7 +306,7 @@ pub(crate) async fn read_key(client: &DatabaseClient, table: &TableRef) -> Resul
         read_columns(client, table).await?;
         return Err(Error::Core(cdcx_core::Error::NoRowIdentity {
             table: table.to_string(),
-            identity: "primary key column, as it is declared with PRIMARY KEY ()".to_owned(),
+            identity: IDENTITY.to_owned(),
         }));
     }
     rows.iter()

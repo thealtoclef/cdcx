@@ -1,17 +1,31 @@
 use std::time::Duration;
 
 use cdcx::postgres::{
-    DropSlotOptions, Lsn, PlanOptions, PostgresReader, PostgresSnapshot, PrepareOptions, ReadOptions, SnapshotOptions,
-    current_position, drop_slot, plan_snapshot, prepare,
+    DiscoveryOptions, DropSlotOptions, Lsn, PlanOptions, PostgresReader, PostgresSnapshot, PrepareOptions, ReadOptions,
+    SnapshotOptions, current_position, discover_tables, drop_slot, plan_snapshot, prepare,
 };
 use cdcx::{MAX_BATCH_BYTES, SnapshotPlanOptions, TableRef};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
 
 use crate::glue::{
-    ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, change_item, next_batch, table_refs,
+    ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, DiscoveredTables, change_item,
+    discovered_tables, next_batch, table_refs,
 };
 use crate::{AsyncRuntime, CdcxError, to_py_err};
+
+/// Lists tables published by one publication, with any table-level blocker discovery found.
+#[pyfunction]
+#[pyo3(signature = (*, connection, publication))]
+pub(crate) fn postgres_discover_tables(
+    py: Python<'_>,
+    connection: &str,
+    publication: String,
+) -> PyResult<DiscoveredTables> {
+    let runtime = AsyncRuntime::new()?;
+    let tables = runtime.run(py, discover_tables(connection, &DiscoveryOptions { publication }))?;
+    Ok(discovered_tables(tables))
+}
 
 #[pyfunction]
 #[pyo3(signature = (*, connection, slot, publication, tables))]

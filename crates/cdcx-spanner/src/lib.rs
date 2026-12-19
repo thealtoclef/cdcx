@@ -11,6 +11,7 @@ mod snapshot;
 mod table;
 mod types;
 
+pub use catalog::{DiscoveryOptions, discover_tables};
 pub use error::{Error, Result};
 pub use position::SpannerPosition;
 pub use reader::{ReadOptions, SpannerReader, current_position};

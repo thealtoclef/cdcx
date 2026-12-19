@@ -53,6 +53,9 @@ pub enum Error {
     #[error("Table {table} does not exist")]
     TableNotFound { table: String },
 
+    #[error("Cannot determine the row identity of {schema}.{table}: key column metadata is not visible")]
+    IdentityMetadataHidden { schema: String, table: String },
+
     #[error("Column {column} of table {table} has a type cdcx does not read: {message}")]
     UnsupportedType {
         table: String,

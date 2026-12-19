@@ -15,6 +15,7 @@ turns them on only with high availability. cdcx assumes default source configura
 `gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5` (with tags, and every server's set). A read's start and stop are
 of the same kind, and it returns the same kind. `current_position` returns the server's end of the binlog as the
 kind asked for, from `SHOW BINARY LOG STATUS`, which writes both from one statement.
+The caller chooses the kind for a new read and keeps the kind of its saved position when resuming.
 
 Positions order only partly: file positions by the file's sequence number then the offset, GTID sets by inclusion.
 The core `Position` trait asks for `PartialOrd`: a start after its stop, or not comparable to it (two GTID sets

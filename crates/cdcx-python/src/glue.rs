@@ -1,6 +1,6 @@
 //! What every source's bindings share: running a read on its runtime, and the values Python passes and receives.
 
-use cdcx::{BatchStream, ChangeBatch, SnapshotChunk, SnapshotPartition, TableRef};
+use cdcx::{BatchStream, ChangeBatch, DiscoveredTable, SnapshotChunk, SnapshotPartition, TableRef};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
 
@@ -18,6 +18,21 @@ pub(crate) fn table_refs(tables: Vec<(String, String)>) -> Vec<TableRef> {
     tables
         .into_iter()
         .map(|(schema, name)| TableRef::new(schema, name))
+        .collect()
+}
+
+/// Catalog entries as Python receives them: `(schema, name)` and an optional rejection reason.
+pub(crate) type DiscoveredTables = Vec<((String, String), Option<String>)>;
+
+pub(crate) fn discovered_tables(tables: Vec<DiscoveredTable>) -> DiscoveredTables {
+    tables
+        .into_iter()
+        .map(
+            |DiscoveredTable {
+                 table,
+                 rejection_reason,
+             }| ((table.schema, table.name), rejection_reason),
+        )
         .collect()
 }
 

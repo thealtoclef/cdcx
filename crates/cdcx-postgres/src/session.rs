@@ -8,7 +8,7 @@ use tokio_postgres::{Client, Config, SimpleQueryMessage};
 use super::Lsn;
 use super::tls::make_tls;
 use super::types::TypeCatalog;
-use cdcx_core::TableRef;
+use cdcx_core::{DiscoveredTable, TableRef};
 
 use crate::{Error, LOG_TARGET, Result};
 use cdcx_core::Error as CoreError;
@@ -378,12 +378,7 @@ async fn check_generated_columns(client: &Client, publication: &str) -> Result<(
 /// key of a table that has one, so an identity index of such a table must be the primary key's. A default or full
 /// identity carries it.
 pub(crate) async fn check_replica_identity(client: &Client, table: &TableRef, relation: &Relation<'_>) -> Result<()> {
-    let query = format!(
-        "SELECT x.relname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid \
-         WHERE i.indrelid = {0} AND i.indisreplident AND NOT i.indisprimary \
-         AND EXISTS (SELECT FROM pg_index p WHERE p.indrelid = {0} AND p.indisprimary)",
-        relation.to_sql()
-    );
+    let query = conflicting_replica_index(&relation.to_sql());
     let indexes = read_rows(client, &query, |row| match row {
         [Some(index)] => Some(index.clone()),
         _ => None,
@@ -396,6 +391,14 @@ pub(crate) async fn check_replica_identity(client: &Client, table: &TableRef, re
         }),
         None => Ok(()),
     }
+}
+
+fn conflicting_replica_index(relation: &str) -> String {
+    format!(
+        "SELECT x.relname FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid \
+         WHERE i.indrelid = {relation} AND i.indisreplident AND NOT i.indisprimary \
+         AND EXISTS (SELECT FROM pg_catalog.pg_index p WHERE p.indrelid = {relation} AND p.indisprimary)"
+    )
 }
 
 /// A table in a catalog query: by its current name, or by its OID, which a rename does not change.
@@ -452,14 +455,10 @@ pub(crate) async fn read_identity(
     table: &TableRef,
     relation: &Relation<'_>,
 ) -> Result<Vec<(String, String)>> {
+    let attributes = identity_attributes(&relation.to_sql());
     let query = format!(
-        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_index i \
-         JOIN pg_attribute a ON a.attrelid = i.indrelid \
-         AND a.attnum = ANY ((i.indkey::int2[])[0:i.indnkeyatts - 1]) \
-         WHERE i.indexrelid = (SELECT indexrelid FROM pg_index \
-         WHERE indrelid = {} AND (indisprimary OR indisreplident) ORDER BY indisprimary DESC LIMIT 1) \
-         ORDER BY array_position(i.indkey::int2[], a.attnum)",
-        relation.to_sql()
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) {attributes} \
+         ORDER BY array_position(i.indkey::int2[], a.attnum)"
     );
     let key = read_rows(client, &query, |row| match row {
         [Some(name), Some(sql_type)] => Some((name.clone(), sql_type.clone())),
@@ -473,6 +472,96 @@ pub(crate) async fn read_identity(
         }));
     }
     Ok(key)
+}
+
+fn identity_attributes(relation: &str) -> String {
+    format!(
+        "FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid \
+         AND a.attnum = ANY ((i.indkey::pg_catalog.int2[])[0:i.indnkeyatts - 1]) \
+         WHERE i.indexrelid = (SELECT indexrelid FROM pg_catalog.pg_index \
+         WHERE indrelid = {relation} AND (indisprimary OR indisreplident) \
+         ORDER BY indisprimary DESC LIMIT 1)"
+    )
+}
+
+/// The publication whose tables to discover.
+#[derive(Debug, Clone)]
+pub struct DiscoveryOptions {
+    pub publication: String,
+}
+
+/// Lists a publication's tables and reports table-level blockers, without preparing replication or checking
+/// publication-wide settings.
+pub async fn discover_tables(connection: &str, options: &DiscoveryOptions) -> Result<Vec<DiscoveredTable>> {
+    let config = parse_config(connection)?;
+    let (client, task) = connect(&config).await?;
+    let tables = discover_publication(&client, &options.publication).await;
+    disconnect(client, task).await;
+    tables
+}
+
+async fn discover_publication(client: &Client, publication: &str) -> Result<Vec<DiscoveredTable>> {
+    let attributes = identity_attributes("c.oid");
+    let conflicting_index = conflicting_replica_index("c.oid");
+    let quoted = quote_literal(publication);
+    // the catalog function expands all-table and schema publications and respects partition-root publishing
+    let query = format!(
+        "SELECT n.nspname, c.relname, CASE \
+           WHEN r.prattrs IS NOT NULL THEN 'columns' \
+           WHEN t.qual IS NOT NULL THEN 'filter' \
+           WHEN NOT EXISTS (SELECT 1 {attributes}) THEN 'identity' \
+         END, ({conflicting_index}) \
+         FROM pg_catalog.pg_publication p \
+         LEFT JOIN LATERAL pg_catalog.pg_get_publication_tables(p.pubname) t ON true \
+         LEFT JOIN pg_catalog.pg_class c ON c.oid = t.relid \
+         LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_publication_rel r ON r.prpubid = p.oid AND r.prrelid = c.oid \
+         WHERE p.pubname = {quoted}::pg_catalog.text \
+         ORDER BY n.nspname, c.relname"
+    );
+    let rows = read_rows(client, &query, |row| match row {
+        [None, None, _, _] => Some(None),
+        [Some(schema), Some(name), blocker, index] => {
+            let table = TableRef::new(schema.as_str(), name.as_str());
+            let rejection_reason = match blocker.as_deref() {
+                Some("columns") => Some(
+                    Error::PublicationColumnList {
+                        table: table.to_string(),
+                        publication: publication.to_owned(),
+                    }
+                    .to_string(),
+                ),
+                Some("filter") => Some(
+                    Error::PublicationRowFilter {
+                        table: table.to_string(),
+                        publication: publication.to_owned(),
+                    }
+                    .to_string(),
+                ),
+                Some("identity") => Some(format!("No {IDENTITY}")),
+                Some(_) => return None,
+                None => index.as_ref().map(|index| {
+                    Error::ReplicaIdentityIndex {
+                        table: table.to_string(),
+                        index: index.clone(),
+                    }
+                    .to_string()
+                }),
+            };
+            Some(Some(DiscoveredTable {
+                table,
+                rejection_reason,
+            }))
+        }
+        _ => None,
+    })
+    .await?;
+    if rows.is_empty() {
+        return Err(Error::PublicationNotFound {
+            publication: publication.to_owned(),
+        });
+    }
+    Ok(rows.into_iter().flatten().collect())
 }
 
 pub(crate) fn quote_table_name(table: &TableRef) -> String {

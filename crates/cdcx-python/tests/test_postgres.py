@@ -51,6 +51,95 @@ def read(*, pg: Postgres, name: str, start: str, stop: str, **kwargs: Any) -> po
     )
 
 
+def test_discovers_only_published_tables_and_reports_table_blockers(pg: Postgres) -> None:
+    pg.sql(
+        """CREATE SCHEMA "discover'pg";
+        CREATE TABLE "discover'pg".plain (id int PRIMARY KEY);
+        CREATE TABLE "discover'pg".keyless (id int);
+        CREATE TABLE "discover'pg".indexed (a int NOT NULL, b int NOT NULL, payload text);
+        CREATE UNIQUE INDEX identity_idx ON "discover'pg".indexed (a, b) INCLUDE (payload);
+        ALTER TABLE "discover'pg".indexed REPLICA IDENTITY USING INDEX identity_idx;
+        CREATE TABLE "discover'pg".conflict (id int PRIMARY KEY, code int NOT NULL);
+        CREATE UNIQUE INDEX discovery_conflicting_key ON "discover'pg".conflict (code);
+        ALTER TABLE "discover'pg".conflict REPLICA IDENTITY USING INDEX discovery_conflicting_key;
+        CREATE TABLE "discover'pg".partial (id int PRIMARY KEY, payload text);
+        CREATE TABLE "discover'pg".filtered (id int PRIMARY KEY);
+        CREATE TABLE "discover'pg".unpublished (id int PRIMARY KEY);
+        CREATE TABLE "discover'pg".partitioned (id int PRIMARY KEY) PARTITION BY RANGE (id);
+        CREATE TABLE "discover'pg".child PARTITION OF "discover'pg".partitioned FOR VALUES FROM (0) TO (10);
+        CREATE TABLE public.discovery_public (id int PRIMARY KEY);
+        CREATE PUBLICATION "discover'pub" FOR TABLE
+            "discover'pg".plain, "discover'pg".keyless, "discover'pg".indexed, "discover'pg".conflict,
+            "discover'pg".partial (id), "discover'pg".filtered WHERE (id > 0), "discover'pg".partitioned,
+            public.discovery_public WITH (publish_via_partition_root = true);"""
+    )
+    slots = pg.sql("SELECT count(*) FROM pg_replication_slots")
+    schema = "discover'pg"
+    tables = dict(postgres.discover_tables(connection=pg.connection, publication="discover'pub"))
+
+    assert {table for table, reason in tables.items() if reason is None} == {
+        (schema, "indexed"),
+        (schema, "partitioned"),
+        (schema, "plain"),
+        ("public", "discovery_public"),
+    }
+    assert {table for table, reason in tables.items() if reason is not None} == {
+        (schema, "conflict"),
+        (schema, "filtered"),
+        (schema, "keyless"),
+        (schema, "partial"),
+    }
+    assert "discovery_conflicting_key" in (tables[schema, "conflict"] or "")
+    assert "filters rows" in (tables[schema, "filtered"] or "")
+    assert "primary key" in (tables[schema, "keyless"] or "")
+    assert "lists columns" in (tables[schema, "partial"] or "")
+    assert pg.sql("SELECT count(*) FROM pg_replication_slots") == slots
+
+
+def test_discovers_all_tables_publication_across_schemas(pg: Postgres) -> None:
+    pg.sql(
+        """CREATE SCHEMA discovery_all;
+        CREATE TABLE discovery_all.items (id int PRIMARY KEY);
+        CREATE TABLE public.discovery_all_items (id int PRIMARY KEY);
+        CREATE UNLOGGED TABLE discovery_all.unlogged (id int PRIMARY KEY);
+        CREATE VIEW discovery_all.ignored AS SELECT * FROM discovery_all.items;
+        CREATE PUBLICATION discovery_everything FOR ALL TABLES;"""
+    )
+    tables = dict(postgres.discover_tables(connection=pg.connection, publication="discovery_everything"))
+
+    assert tables["discovery_all", "items"] is None
+    assert tables["public", "discovery_all_items"] is None
+    assert ("discovery_all", "unlogged") not in tables
+    assert ("discovery_all", "ignored") not in tables
+
+
+def test_distinguishes_an_empty_publication_from_an_unknown_one(pg: Postgres) -> None:
+    publication = "p" * int(pg.sql("SHOW max_identifier_length"))
+    pg.sql(f"CREATE PUBLICATION {publication};")
+
+    assert postgres.discover_tables(connection=pg.connection, publication=publication) == []
+    with pytest.raises(cdcx.CdcxError, match="Publication .* does not exist"):
+        postgres.discover_tables(connection=pg.connection, publication=f"{publication}x")
+
+
+def test_discovers_schema_publication_when_search_path_shadows_catalogs(pg: Postgres) -> None:
+    pg.sql(
+        """CREATE SCHEMA discovery_shadow;
+        CREATE TABLE discovery_shadow.pg_class (id int PRIMARY KEY);
+        CREATE TABLE discovery_shadow.pg_namespace (id int PRIMARY KEY);
+        CREATE TABLE discovery_shadow.pg_index (id int PRIMARY KEY);
+        CREATE TABLE discovery_shadow.pg_attribute (id int PRIMARY KEY);
+        CREATE TABLE discovery_shadow.pg_publication (id int PRIMARY KEY);
+        CREATE PUBLICATION discovery_schema_pub FOR TABLES IN SCHEMA discovery_shadow;"""
+    )
+    connection = f"{pg.connection} options='-c search_path=discovery_shadow,pg_catalog'"
+
+    assert dict(postgres.discover_tables(connection=connection, publication="discovery_schema_pub")) == {
+        ("discovery_shadow", name): None
+        for name in ("pg_attribute", "pg_class", "pg_index", "pg_namespace", "pg_publication")
+    }
+
+
 def test_reads_changes_as_pyarrow_batches_and_chains_positions(pg: Postgres) -> None:
     make_source(pg=pg, name="py_basic")
     start = postgres.current_position(pg.connection)

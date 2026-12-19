@@ -1,6 +1,6 @@
 use cdcx::spanner::{
-    Connection, Credentials, ReadOptions, SnapshotOptions, SpannerPosition, SpannerReader, SpannerSnapshot,
-    current_position, plan_snapshot,
+    Connection, Credentials, DiscoveryOptions, ReadOptions, SnapshotOptions, SpannerPosition, SpannerReader,
+    SpannerSnapshot, current_position, discover_tables, plan_snapshot,
 };
 use cdcx::{MAX_BATCH_BYTES, SnapshotPlanOptions, TableRef};
 use std::sync::Mutex;
@@ -10,9 +10,24 @@ use pyo3::types::PyDict;
 use pyo3_arrow::PyRecordBatch;
 
 use crate::glue::{
-    ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, change_item, next_batch, table_refs,
+    ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, DiscoveredTables, change_item,
+    discovered_tables, next_batch, table_refs,
 };
 use crate::{AsyncRuntime, CdcxError, to_py_err};
+
+/// Lists tables watched by one change stream, with any table-level blocker discovery found.
+#[pyfunction]
+#[pyo3(signature = (*, connection, change_stream))]
+pub(crate) fn spanner_discover_tables(
+    py: Python<'_>,
+    connection: &Bound<'_, PyDict>,
+    change_stream: String,
+) -> PyResult<DiscoveredTables> {
+    let connection = parse_connection(connection)?;
+    let runtime = AsyncRuntime::new()?;
+    let tables = runtime.run(py, discover_tables(&connection, &DiscoveryOptions { change_stream }))?;
+    Ok(discovered_tables(tables))
+}
 
 #[pyfunction]
 pub(crate) fn spanner_current_position(py: Python<'_>, connection: &Bound<'_, PyDict>) -> PyResult<String> {
