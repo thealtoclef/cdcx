@@ -2,6 +2,7 @@
 name = "cdcx"
 version = "0.1.0"
 description = "Bounded change data capture reader for databases, yielding Arrow record batches"
+dynamic = ["readme"]
 requires-python = ">=3.11"
 dependencies = ["pyarrow>=14"]
 
