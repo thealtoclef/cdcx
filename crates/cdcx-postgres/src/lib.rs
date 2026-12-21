@@ -15,7 +15,7 @@ mod types;
 
 pub use error::{Error, Result};
 pub use lsn::Lsn;
-pub use reader::{PostgresReader, ReadOptions, current_position};
+pub use reader::{PostgresReader, ReadOptions, SlotHealth, SlotHealthOptions, current_position, slot_health};
 pub use session::{DiscoveryOptions, discover_tables};
 pub use snapshot::{PlanOptions, PostgresSnapshot, SnapshotOptions, plan_snapshot};
 pub use source::{DropSlotOptions, PrepareOptions, drop_slot, prepare};

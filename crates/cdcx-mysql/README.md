@@ -15,11 +15,34 @@ without a primary key on, which the server lists in `SHOW INDEX` before any othe
 with the Arrow field metadata `cdcx.identity` set to `true`. A table with neither is rejected, as its rows cannot be
 told apart.
 
+## Positions and replica reads
+
+A file position includes the UUID of the server that wrote it: `file:<server-uuid>:<binlog-file>:<offset>`.
+Store the whole string as returned by `current_position` or the change reader. cdcx refuses to read it on
+a different server. A bare legacy `file:<binlog-file>:<offset>` has no verified server identity; take a new
+snapshot rather than assigning it the UUID of the current endpoint. The UUID cannot detect a binlog reset on
+the same server. GTID positions keep their existing format and can resume on a server with the required history.
+
+When reading the binlog from a replica, pass `replica=True` in Python or `replica: true` in Rust to
+`current_position`, the change read, and `binlog_health`. cdcx then refuses a server with
+`log_replica_updates=OFF`: the replica may apply upstream writes without writing them to its own binlog.
+This check does not verify that the replica is caught up or that its replication filters include the tables.
+
+`binlog_health` checks whether a saved position belongs to the source and is still available without opening a
+binlog stream. Its `backlog_bytes` estimates the remaining bytes from a file position, across all tables.
+It is absent for GTID positions. A foreign, purged, or ahead position is an error, as in a change read.
+
 TLS is set in the connection URL: `require_ssl=true`, with `ssl_ca=<path to a PEM file>` for a server whose CA is
 not a public one (Cloud SQL, RDS), and `verify_ca` or `verify_identity` set to `false` to skip a check: a server
 whose certificate does not name its host, such as Cloud SQL reached by IP, needs `verify_identity=false`.
 
 ## Cost on the source
+
+Planning and reading snapshot chunks accept optional `lock_timeout` and `statement_timeout` in Python, in
+seconds, or `SnapshotTimeouts` in Rust. They must be positive when supplied and apply only to the snapshot
+connection. MySQL applies the lock timeout per metadata lock attempt, rounded up to whole seconds, and the
+statement timeout to read-only `SELECT` statements, rounded up to milliseconds. Omitted values keep the session
+settings. These limits do not set a deadline for the whole plan or chunk.
 
 A read streams the binlog twice: once from its start to the server's current end, reading only DDL statements,
 then from its start to its stop, decoding rows. Each pass is a replica's binlog dump; the server sends the binlog
@@ -50,7 +73,7 @@ lost even so, or when the caller has to act.
 | Source event | What the binlog shows | What the caller does |
 |---|---|---|
 | A change made with `SET sql_log_bin = 0` | Nothing | Take a new snapshot of the table |
-| A file position read on one server and passed to another, as after a failover | The other server's file of that name, if it has one, holds its own events, and a read from an event boundary in it succeeds | Read by GTID set on servers with GTIDs; take a new snapshot after a failover otherwise |
+| A binlog reset on the same server reuses a saved file name and offset | The UUID is unchanged and the same coordinates can point to different events | Take a new snapshot after resetting the binlog |
 | A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the row identity ordered by `_cdc_position` |
 
 ### Detected or flagged, but data is lost or altered

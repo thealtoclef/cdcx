@@ -74,6 +74,97 @@ pub async fn current_position(connection: &str) -> Result<Lsn> {
     result
 }
 
+/// The replication slot to inspect.
+#[derive(Debug, Clone)]
+pub struct SlotHealthOptions {
+    pub slot: String,
+}
+
+/// The server's current view of a slot and the WAL it retains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotHealth {
+    /// Logical decoding plugin, if this is a logical slot.
+    pub plugin: Option<String>,
+    pub active: bool,
+    pub restart_lsn: Option<Lsn>,
+    pub confirmed_flush_lsn: Option<Lsn>,
+    pub wal_status: Option<String>,
+    /// The server's remaining WAL budget before the slot risks being lost; may be negative.
+    pub safe_wal_size: Option<i64>,
+    /// Bytes between the restart LSN and the current WAL position, if both are known.
+    pub retained_wal_bytes: Option<u64>,
+    pub invalidation_reason: Option<String>,
+}
+
+/// Inspects the slot without acquiring it or acknowledging WAL. A missing slot returns `None`.
+pub async fn slot_health(connection: &str, options: &SlotHealthOptions) -> Result<Option<SlotHealth>> {
+    let config = parse_config(connection)?;
+    let (client, task) = connect(&config).await?;
+    let result = read_slot_health(&client, &options.slot).await;
+    disconnect(client, task).await;
+    result
+}
+
+/// `invalidation_reason` was added in Postgres 17. Looking it up in the row as JSON also works on older servers.
+fn slot_query(slot: &str, columns: &str) -> String {
+    format!(
+        "SELECT {columns}, to_jsonb(s) ->> 'invalidation_reason' FROM pg_replication_slots s WHERE slot_name = {}",
+        quote_literal(slot)
+    )
+}
+
+async fn read_slot_health(client: &Client, slot: &str) -> Result<Option<SlotHealth>> {
+    let query = slot_query(
+        slot,
+        "plugin, active::text, restart_lsn::text, confirmed_flush_lsn::text, wal_status, \
+         safe_wal_size::text, \
+         (CASE WHEN pg_is_in_recovery() THEN greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) \
+         ELSE pg_current_wal_lsn() END)::text",
+    );
+    let Some(row) = simple_query(client, &query).await?.into_iter().next() else {
+        return Ok(None);
+    };
+    let unexpected = |message: &str| CoreError::UnexpectedResult {
+        query: query.clone(),
+        message: message.to_owned(),
+    };
+    let [
+        plugin,
+        Some(active),
+        restart,
+        confirmed,
+        wal_status,
+        safe,
+        current,
+        invalidation_reason,
+    ] = <[Option<String>; 8]>::try_from(row).map_err(|_| unexpected("expected eight slot health columns"))?
+    else {
+        return Err(unexpected("expected slot activity status").into());
+    };
+    let active = active.parse().map_err(|_| unexpected("invalid slot activity status"))?;
+    let restart_lsn: Option<Lsn> = restart.as_deref().map(str::parse).transpose()?;
+    let confirmed_flush_lsn = confirmed.as_deref().map(str::parse).transpose()?;
+    let safe_wal_size = safe
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| unexpected("invalid safe WAL size"))?;
+    let current_lsn: Option<Lsn> = current.as_deref().map(str::parse).transpose()?;
+    let retained_wal_bytes = restart_lsn
+        .zip(current_lsn)
+        .map(|(restart, current)| current.as_u64().saturating_sub(restart.as_u64()));
+    Ok(Some(SlotHealth {
+        plugin,
+        active,
+        restart_lsn,
+        confirmed_flush_lsn,
+        wal_status,
+        safe_wal_size,
+        retained_wal_bytes,
+        invalidation_reason,
+    }))
+}
+
 /// Checks the slot and the publication, and reads the requested tables' OIDs and the type catalog, on a plain
 /// connection that closes after.
 async fn check_source(config: &Config, options: &ReadOptions) -> Result<(HashMap<u64, TableRef>, TypeCatalog)> {
@@ -710,12 +801,10 @@ fn decode_message(bytes: &Bytes, position: Lsn) -> Result<ReplicationMessage<Log
 }
 
 async fn check_slot(client: &Client, options: &ReadOptions) -> Result<()> {
-    // `wal_status` is `lost` for a slot invalidated for any cause; Postgres 17 also names the cause, as
-    // `invalidation_reason`, which read as JSON is absent before
-    let query = format!(
-        "SELECT plugin, confirmed_flush_lsn::text, active_pid::text, wal_status, \
-         to_jsonb(s) ->> 'invalidation_reason' FROM pg_replication_slots s WHERE slot_name = {}",
-        quote_literal(&options.slot)
+    // `wal_status` is `lost` for a slot invalidated for any cause.
+    let query = slot_query(
+        &options.slot,
+        "plugin, confirmed_flush_lsn::text, active_pid::text, wal_status",
     );
     let confirmed = poll_until(
         options.slot_wait,

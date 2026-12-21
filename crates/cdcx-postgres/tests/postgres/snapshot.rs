@@ -4,11 +4,135 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
 use cdcx_core::{
     BatchStream, MAX_BATCH_BYTES, OPERATION_COLUMN, POSITION_COLUMN, SnapshotChunk, SnapshotPartition,
-    SnapshotPlanOptions, TableRef,
+    SnapshotPlanOptions, SnapshotTimeouts, TableRef,
 };
 use cdcx_postgres::{PlanOptions, PostgresSnapshot, SnapshotOptions, plan_snapshot};
 
 use crate::fixture::{Fixture, rows};
+
+#[tokio::test]
+async fn a_blocked_plan_uses_postgres_statement_timeout_and_can_be_restarted() {
+    let f = Fixture::new(
+        "blocked_plan",
+        &[
+            "CREATE TABLE blocked_plan (id int PRIMARY KEY)",
+            "INSERT INTO blocked_plan VALUES (1), (2)",
+        ],
+    )
+    .await;
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new("public", "blocked_plan"),
+            chunk_rows: 1,
+        },
+        position: f.position().await,
+        position_wait: Duration::from_secs(30),
+        timeouts: SnapshotTimeouts {
+            lock: None,
+            statement: Some(Duration::from_millis(500)),
+        },
+    };
+
+    f.execute("BEGIN; LOCK TABLE blocked_plan IN ACCESS EXCLUSIVE MODE")
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), plan_snapshot(&f.connection, &options))
+        .await
+        .expect("Postgres did not enforce the statement timeout")
+        .unwrap_err();
+    assert_pg_timeout(error, tokio_postgres::error::SqlState::QUERY_CANCELED);
+    f.execute("ROLLBACK").await;
+
+    let chunks = plan_snapshot(&f.connection, &options).await.unwrap();
+    assert_eq!(chunks[0].end, Some(vec![Some("2".to_owned())]));
+}
+
+#[tokio::test]
+async fn rejects_explicit_timeouts_outside_the_postgres_range() {
+    let f = Fixture::new("timeout_range", &["CREATE TABLE timeout_range (id int PRIMARY KEY)"]).await;
+    let mut options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new("public", "timeout_range"),
+            chunk_rows: 10,
+        },
+        position: f.position().await,
+        position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
+    };
+    let max = Duration::from_millis(i32::MAX as u64);
+    for timeout in [Duration::ZERO, max + Duration::from_nanos(1)] {
+        options.timeouts.statement = Some(timeout);
+        let error = plan_snapshot(&f.connection, &options).await.unwrap_err();
+        assert!(matches!(
+            error,
+            cdcx_postgres::Error::Core(cdcx_core::Error::InvalidSnapshotTimeout {
+                kind: "statement",
+                timeout: rejected,
+                ..
+            }) if rejected == timeout
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_page_uses_postgres_lock_timeout_and_can_be_restarted() {
+    let f = Fixture::new(
+        "blocked_page",
+        &[
+            "CREATE TABLE blocked_page (id int PRIMARY KEY)",
+            "INSERT INTO blocked_page VALUES (1), (2)",
+        ],
+    )
+    .await;
+    let [chunk] = f.plan("blocked_page", 1000).await.try_into().unwrap();
+    let options = SnapshotOptions {
+        chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts {
+            lock: Some(Duration::from_nanos(1)),
+            statement: None,
+        },
+        batch_rows: 10,
+        batch_bytes: MAX_BATCH_BYTES,
+    };
+    let mut snapshot = PostgresSnapshot::start(&f.connection, options.clone()).await.unwrap();
+
+    f.execute("BEGIN; LOCK TABLE blocked_page IN ACCESS EXCLUSIVE MODE")
+        .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), snapshot.next_batch())
+        .await
+        .expect("Postgres did not enforce the lock timeout")
+        .unwrap_err();
+    assert_pg_timeout(error, tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE);
+    assert!(matches!(
+        snapshot.next_batch().await,
+        Err(cdcx_postgres::Error::Core(cdcx_core::Error::SnapshotFailed))
+    ));
+    let open: i64 = f
+        .client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+             AND pid <> pg_backend_pid() AND xact_start IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(open, 0, "failed page left a transaction open");
+    f.execute("ROLLBACK").await;
+
+    let mut restarted = PostgresSnapshot::start(&f.connection, options).await.unwrap();
+    let batch = restarted.next_batch().await.unwrap().unwrap();
+    assert_eq!(rows(batch.batch(), &["id"]), ["id=1", "id=2"]);
+    assert!(restarted.next_batch().await.unwrap().is_none());
+}
+
+fn assert_pg_timeout(error: cdcx_postgres::Error, expected: tokio_postgres::error::SqlState) {
+    let cdcx_postgres::Error::Postgres { source, .. } = error else {
+        panic!("expected a Postgres timeout, got {error}");
+    };
+    assert_eq!(source.code(), Some(&expected), "{source}");
+}
 
 #[tokio::test]
 async fn reads_the_rows_of_a_table_in_batches_without_generated_or_dropped_columns() {
@@ -93,6 +217,7 @@ async fn fails_to_plan_a_missing_table() {
         },
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
     };
 
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
@@ -118,6 +243,7 @@ async fn fails_to_plan_a_view() {
         },
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
     };
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
 
@@ -134,6 +260,7 @@ async fn rejects_a_zero_chunk_size() {
         },
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
     };
 
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
@@ -151,6 +278,7 @@ async fn fails_to_plan_a_table_without_a_primary_key() {
         },
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
     };
 
     let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
@@ -253,6 +381,7 @@ async fn fails_to_read_a_chunk_once_the_primary_key_changed() {
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -356,6 +485,7 @@ async fn fails_a_chunk_whose_partition_left_the_table_since_planning() {
         chunk: high,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -387,6 +517,7 @@ async fn fails_a_chunk_whose_partition_was_replaced_between_batches() {
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -426,6 +557,7 @@ async fn fails_a_chunk_whose_partition_was_attached_again_under_another_bound() 
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -455,6 +587,7 @@ async fn fails_a_chunk_naming_a_partition_of_a_table_that_has_none() {
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -477,6 +610,7 @@ async fn fails_a_chunk_whose_bound_holds_null() {
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -589,6 +723,7 @@ async fn fails_to_read_a_chunk_once_a_key_type_changed() {
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -616,6 +751,7 @@ async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -695,6 +831,7 @@ async fn holds_no_transaction_or_lock_between_batches_and_follows_a_column_added
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -758,6 +895,7 @@ async fn fails_a_chunk_whose_table_was_dropped_and_created_again_between_batches
         chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };

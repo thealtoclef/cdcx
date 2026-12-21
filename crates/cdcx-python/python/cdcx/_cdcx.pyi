@@ -3,7 +3,7 @@ from typing import Literal
 
 import pyarrow as pa
 
-from cdcx._types import SnapshotChunk, SpannerConnection
+from cdcx._types import BinlogHealth, SlotHealth, SnapshotChunk, SpannerConnection
 
 __version__: str
 
@@ -42,6 +42,7 @@ class SpannerSnapshot(Iterator[pa.RecordBatch]):
 def postgres_discover_tables(*, connection: str, publication: str) -> list[tuple[tuple[str, str], str | None]]: ...
 def postgres_prepare(*, connection: str, slot: str, publication: str, tables: list[tuple[str, str]]) -> str: ...
 def postgres_drop_slot(*, connection: str, slot: str) -> None: ...
+def postgres_slot_health(*, connection: str, slot: str) -> SlotHealth | None: ...
 def postgres_current_position(connection: str) -> str: ...
 def postgres_read(
     *,
@@ -57,7 +58,14 @@ def postgres_read(
     batch_bytes: int = 1 << 30,
 ) -> PostgresChanges: ...
 def postgres_plan_snapshot(
-    *, connection: str, table: tuple[str, str], position: str, position_wait: float, chunk_rows: int = 100_000
+    *,
+    connection: str,
+    table: tuple[str, str],
+    position: str,
+    position_wait: float,
+    chunk_rows: int = 100_000,
+    lock_timeout: float | None = None,
+    statement_timeout: float | None = None,
 ) -> list[SnapshotChunk]: ...
 def postgres_snapshot(
     *,
@@ -67,9 +75,12 @@ def postgres_snapshot(
     position_wait: float,
     batch_rows: int = 10_000,
     batch_bytes: int = 1 << 30,
+    lock_timeout: float | None = None,
+    statement_timeout: float | None = None,
 ) -> PostgresSnapshot: ...
 def mysql_discover_tables(*, connection: str, schema: str) -> list[tuple[tuple[str, str], str | None]]: ...
-def mysql_current_position(*, connection: str, kind: Literal["file", "gtid"]) -> str: ...
+def mysql_current_position(*, connection: str, kind: Literal["file", "gtid"], replica: bool = False) -> str: ...
+def mysql_binlog_health(*, connection: str, position: str, replica: bool = False) -> BinlogHealth: ...
 def mysql_read(
     *,
     connection: str,
@@ -77,14 +88,26 @@ def mysql_read(
     start: str,
     stop: str,
     server_id: int,
+    replica: bool = False,
     batch_rows: int = 10_000,
     batch_bytes: int = 1 << 30,
 ) -> MysqlChanges: ...
 def mysql_plan_snapshot(
-    *, connection: str, table: tuple[str, str], chunk_rows: int = 100_000
+    *,
+    connection: str,
+    table: tuple[str, str],
+    chunk_rows: int = 100_000,
+    lock_timeout: float | None = None,
+    statement_timeout: float | None = None,
 ) -> list[SnapshotChunk]: ...
 def mysql_snapshot(
-    *, connection: str, chunk: SnapshotChunk, batch_rows: int = 10_000, batch_bytes: int = 1 << 30
+    *,
+    connection: str,
+    chunk: SnapshotChunk,
+    batch_rows: int = 10_000,
+    batch_bytes: int = 1 << 30,
+    lock_timeout: float | None = None,
+    statement_timeout: float | None = None,
 ) -> MysqlSnapshot: ...
 def spanner_discover_tables(
     *, connection: SpannerConnection, change_stream: str

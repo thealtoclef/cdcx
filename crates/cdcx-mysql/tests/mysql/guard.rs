@@ -1,4 +1,6 @@
-use cdcx_mysql::{BinlogFile, MysqlPosition, PositionKind};
+use cdcx_mysql::{
+    BinlogHealthOptions, Error, MysqlPosition, PositionKind, PositionOptions, binlog_health, current_position,
+};
 
 use crate::fixture::Fixture;
 
@@ -146,13 +148,11 @@ async fn rejects_positions_of_different_kinds_or_out_of_order() {
 async fn fails_a_stop_past_the_servers_binlog() {
     let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY)"]).await;
     let start = f.position(PositionKind::File).await;
-    let MysqlPosition::File(BinlogFile { file, offset }) = start.clone() else {
+    let MysqlPosition::File(mut stop) = start.clone() else {
         unreachable!()
     };
-    let stop = MysqlPosition::File(BinlogFile {
-        file,
-        offset: offset + 1_000_000,
-    });
+    stop.file.offset += 1_000_000;
+    let stop = MysqlPosition::File(stop);
 
     let err = f.read_err(f.options(&["items"], start, stop)).await;
 
@@ -165,14 +165,168 @@ async fn fails_a_start_the_server_purged() {
     let start = f.position(PositionKind::File).await;
     f.execute("FLUSH BINARY LOGS").await;
     let stop = f.position(PositionKind::File).await;
-    let MysqlPosition::File(BinlogFile { file, .. }) = &stop else {
+    let MysqlPosition::File(file) = &stop else {
         unreachable!()
     };
-    f.execute(&format!("PURGE BINARY LOGS TO '{file}'")).await;
+    f.execute(&format!("PURGE BINARY LOGS TO '{}'", file.file.file)).await;
 
     let err = f.read_err(f.options(&["items"], start, stop)).await;
 
     assert!(err.contains("no longer in the binlog"), "{err}");
+}
+
+#[tokio::test]
+async fn rejects_a_foreign_file_checkpoint_even_with_identical_file_coordinates() {
+    let ddl = ["CREATE TABLE items (id int PRIMARY KEY)"];
+    let (local, foreign) = tokio::join!(Fixture::new(&ddl), Fixture::new(&ddl));
+    let current = local.position(PositionKind::File).await;
+    let MysqlPosition::File(local_file) = &current else {
+        unreachable!()
+    };
+    let MysqlPosition::File(mut foreign_file) = foreign.position(PositionKind::File).await else {
+        unreachable!()
+    };
+    assert_ne!(foreign_file.server_uuid, local_file.server_uuid);
+    // Make the foreign checkpoint indistinguishable from the local one if a read ignores the UUID.
+    foreign_file.file.clone_from(&local_file.file);
+    let foreign_checkpoint = MysqlPosition::File(foreign_file.clone());
+
+    for stop in [current.clone(), foreign_checkpoint.clone()] {
+        let error = local
+            .read_err(local.options(&["items"], foreign_checkpoint.clone(), stop))
+            .await;
+        assert!(
+            error.contains(&local_file.server_uuid) && error.contains(&foreign_file.server_uuid),
+            "{error}"
+        );
+    }
+
+    let err = binlog_health(
+        &local.connection,
+        &BinlogHealthOptions {
+            position: foreign_checkpoint,
+            replica: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::ServerUuidMismatch { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn rejects_a_configured_replica_that_does_not_log_applied_changes() {
+    let f = Fixture::with_flags(
+        &["--log-replica-updates=OFF"],
+        &["CREATE TABLE items (id int PRIMARY KEY)"],
+    )
+    .await;
+    let at = f.position(PositionKind::File).await;
+    let mut options = f.options(&["items"], at.clone(), at.clone());
+    options.replica = true;
+    let error = f.read_err(options).await;
+    assert!(error.contains("log_replica_updates"), "{error}");
+
+    let err = current_position(
+        &f.connection,
+        PositionOptions {
+            kind: PositionKind::File,
+            replica: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::ServerSetting { setting, .. } if setting == "log_replica_updates"),
+        "{err}"
+    );
+
+    let err = binlog_health(
+        &f.connection,
+        &BinlogHealthOptions {
+            position: at,
+            replica: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::ServerSetting { setting, .. } if setting == "log_replica_updates"),
+        "{err}"
+    );
+    assert_eq!(
+        f.query_column("SELECT IF(@@GLOBAL.log_replica_updates, 'ON', 'OFF')")
+            .await,
+        ["OFF"]
+    );
+}
+
+#[tokio::test]
+async fn measures_file_backlog_across_rotations_and_rejects_unavailable_offsets() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY)"]).await;
+    let start = f.position(PositionKind::File).await;
+    let MysqlPosition::File(file) = &start else {
+        unreachable!()
+    };
+    let mut probe = BinlogHealthOptions {
+        position: start.clone(),
+        replica: false,
+    };
+    assert_eq!(
+        binlog_health(&f.connection, &probe).await.unwrap().backlog_bytes,
+        Some(0)
+    );
+
+    f.execute("INSERT INTO items VALUES (1); FLUSH BINARY LOGS; INSERT INTO items VALUES (2)")
+        .await;
+    let MysqlPosition::File(end) = f.position(PositionKind::File).await else {
+        unreachable!()
+    };
+    assert_ne!(file.file.file, end.file.file);
+    let old_size = f.binlog_size(&file.file.file).await;
+    let expected = old_size - file.file.offset + end.file.offset;
+    assert_eq!(
+        binlog_health(&f.connection, &probe).await.unwrap().backlog_bytes,
+        Some(expected)
+    );
+
+    let mut ahead = file.clone();
+    ahead.file.offset = old_size + 1;
+    probe.position = MysqlPosition::File(ahead);
+    let err = binlog_health(&f.connection, &probe).await.unwrap_err();
+    assert!(matches!(err, Error::StartAhead { .. }), "{err}");
+
+    f.execute(&format!("PURGE BINARY LOGS TO '{}'", end.file.file)).await;
+    probe.position = start;
+    let err = binlog_health(&f.connection, &probe).await.unwrap_err();
+    assert!(matches!(err, Error::StartPurged { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn validates_gtid_health_without_claiming_a_byte_backlog() {
+    let f = Fixture::with_flags(GTID_ON, &["CREATE TABLE items (id int PRIMARY KEY)"]).await;
+    let start = f.position(PositionKind::Gtid).await;
+    let mut probe = BinlogHealthOptions {
+        position: start.clone(),
+        replica: false,
+    };
+    f.execute("INSERT INTO items VALUES (1)").await;
+    let executed = f.position(PositionKind::Gtid).await;
+    assert_eq!(binlog_health(&f.connection, &probe).await.unwrap().backlog_bytes, None);
+
+    probe.position = format!("{executed},{FOREIGN}:1").parse().unwrap();
+    let err = binlog_health(&f.connection, &probe).await.unwrap_err();
+    assert!(matches!(err, Error::StartNotExecuted { .. }), "{err}");
+
+    f.execute("FLUSH BINARY LOGS").await;
+    let MysqlPosition::File(file) = f.position(PositionKind::File).await else {
+        unreachable!()
+    };
+    f.execute(&format!("PURGE BINARY LOGS TO '{}'", file.file.file)).await;
+    probe.position = start;
+    let err = binlog_health(&f.connection, &probe).await.unwrap_err();
+    assert!(matches!(err, Error::StartPurged { .. }), "{err}");
+    probe.position = executed;
+    assert_eq!(binlog_health(&f.connection, &probe).await.unwrap().backlog_bytes, None);
 }
 
 #[tokio::test]
@@ -182,7 +336,8 @@ async fn fails_on_a_server_writing_minimal_row_images() {
         &["CREATE TABLE items (id int PRIMARY KEY)"],
     )
     .await;
-    let start: MysqlPosition = "file:binlog.000002:4".parse().unwrap();
+    let uuid = f.query_column("SELECT @@GLOBAL.server_uuid").await;
+    let start: MysqlPosition = format!("file:{}:binlog.000002:4", uuid[0]).parse().unwrap();
 
     let err = f.read_err(f.options(&["items"], start.clone(), start)).await;
 

@@ -95,7 +95,7 @@ async fn reads_only_the_requested_tables_in_batches_that_resume_where_they_end()
 }
 
 #[tokio::test]
-async fn reads_across_binlog_files_and_resumes_in_the_next() {
+async fn reads_across_binlog_files_and_resumes_from_a_serialized_checkpoint() {
     let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY)"]).await;
     let start = f.position(PositionKind::File).await;
     f.execute("INSERT INTO items VALUES (1)").await;
@@ -106,13 +106,15 @@ async fn reads_across_binlog_files_and_resumes_in_the_next() {
     let stop = f.position(PositionKind::File).await;
 
     let (first, position) = f.read_all(f.options(&["items"], start, middle.clone())).await;
-    let (second, _) = f.read_all(f.options(&["items"], position.clone(), stop)).await;
+    let MysqlPosition::File(file) = &position else {
+        unreachable!()
+    };
+    let uuid = f.query_column("SELECT @@GLOBAL.server_uuid").await;
+    let saved = serde_json::to_string(&position).unwrap();
+    assert_eq!(saved, format!("\"file:{}:{}\"", uuid[0], file.file));
+    let reopened: MysqlPosition = serde_json::from_str(&saved).unwrap();
+    let (second, _) = f.read_all(f.options(&["items"], reopened, stop)).await;
 
-    assert_ne!(
-        crate::fixture::DATABASE,
-        "",
-        "{position} and {middle} are in the second file"
-    );
     assert_eq!(position, middle);
     assert_eq!(all(&first, &["id"]), ["id=1", "id=2"]);
     assert_eq!(all(&second, &["id"]), ["id=3"]);

@@ -35,6 +35,18 @@ tell from the primary's.
 Changes are still read from the primary: decoding on a standby needs `hot_standby_feedback`, which lets the
 standby's queries hold back vacuum on the primary.
 
+## Snapshot timeouts and slot health
+
+Planning and reading snapshot chunks accept optional `lock_timeout` and `statement_timeout` in Python, in
+seconds, or `SnapshotTimeouts` in Rust. Both must be positive when supplied, round up to milliseconds, and apply
+only to the snapshot connection. Omitted values keep the session settings. These are per-lock and per-statement
+limits, not a deadline for the whole plan or chunk. The standby replay wait is separate.
+
+`slot_health` returns the slot's plugin, activity, positions, retained WAL bytes, WAL status, and
+`safe_wal_size` and invalidation reason when the server reports them. It returns no value when the slot does
+not exist and never creates, drops, or advances a slot. Use it to decide when to alert on WAL retention;
+cdcx does not set a threshold or monitor slots in the background.
+
 ## Logging
 
 cdcx logs through `tracing` under the target `cdcx.postgres`; in Python the events arrive on the `logging` logger of

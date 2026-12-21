@@ -1,6 +1,8 @@
 //! What every source's bindings share: running a read on its runtime, and the values Python passes and receives.
 
-use cdcx::{BatchStream, ChangeBatch, DiscoveredTable, SnapshotChunk, SnapshotPartition, TableRef};
+use std::time::Duration;
+
+use cdcx::{BatchStream, ChangeBatch, DiscoveredTable, SnapshotChunk, SnapshotPartition, SnapshotTimeouts, TableRef};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
 
@@ -12,6 +14,19 @@ pub(crate) const DEFAULT_CHUNK_ROWS: u64 = 100_000;
 
 /// Rows per batch unless the caller says otherwise.
 pub(crate) const DEFAULT_BATCH_ROWS: usize = 10_000;
+
+/// A duration supplied in seconds.
+pub(crate) fn parse_seconds(what: &str, seconds: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|e| CdcxError::new_err(format!("{what} must be a non-negative number of seconds: {e}")))
+}
+
+pub(crate) fn snapshot_timeouts(lock: Option<f64>, statement: Option<f64>) -> PyResult<SnapshotTimeouts> {
+    Ok(SnapshotTimeouts {
+        lock: lock.map(|s| parse_seconds("Lock timeout", s)).transpose()?,
+        statement: statement.map(|s| parse_seconds("Statement timeout", s)).transpose()?,
+    })
+}
 
 /// Tables as Python passes them, `(schema, name)` pairs.
 pub(crate) fn table_refs(tables: Vec<(String, String)>) -> Vec<TableRef> {

@@ -8,8 +8,8 @@ use cdcx_core::{
     BatchStream, ChangeBatch, MAX_BATCH_BYTES, SnapshotChunk, SnapshotPlanOptions, TableRef, identity_columns,
 };
 use cdcx_mysql::{
-    MysqlPosition, MysqlReader, MysqlSnapshot, PositionKind, PositionOptions, ReadOptions, SnapshotOptions,
-    current_position, plan_snapshot,
+    MysqlPosition, MysqlReader, MysqlSnapshot, PlanOptions, PositionKind, PositionOptions, ReadOptions,
+    SnapshotOptions, current_position, plan_snapshot,
 };
 use mysql_async::prelude::Queryable;
 use testcontainers::runners::AsyncRunner;
@@ -73,6 +73,15 @@ impl Fixture {
             .collect()
     }
 
+    pub async fn binlog_size(&self, file: &str) -> u64 {
+        let mut conn = self.pool.get_conn().await.unwrap();
+        let rows: Vec<mysql_async::Row> = conn.query("SHOW BINARY LOGS").await.unwrap();
+        rows.iter()
+            .find(|row| row.get::<String, _>(0).as_deref() == Some(file))
+            .and_then(|row| row.get(1))
+            .unwrap()
+    }
+
     /// The first column of each row a query returns, as text.
     pub async fn query_column(&self, sql: &str) -> Vec<String> {
         let mut conn = self.pool.get_conn().await.unwrap();
@@ -80,7 +89,7 @@ impl Fixture {
     }
 
     pub async fn position(&self, kind: PositionKind) -> MysqlPosition {
-        current_position(&self.connection, PositionOptions { kind })
+        current_position(&self.connection, PositionOptions { kind, replica: false })
             .await
             .unwrap()
     }
@@ -94,6 +103,7 @@ impl Fixture {
             tables: tables.iter().map(|t| TableRef::new(DATABASE, *t)).collect(),
             start,
             stop,
+            replica: false,
             server_id: 4242,
             batch_rows: 1000,
             batch_bytes: MAX_BATCH_BYTES,
@@ -118,9 +128,12 @@ impl Fixture {
     }
 
     pub async fn plan(&self, table: &str, chunk_rows: u64) -> Vec<SnapshotChunk> {
-        let options = SnapshotPlanOptions {
-            table: TableRef::new(DATABASE, table),
-            chunk_rows,
+        let options = PlanOptions {
+            plan: SnapshotPlanOptions {
+                table: TableRef::new(DATABASE, table),
+                chunk_rows,
+            },
+            timeouts: Default::default(),
         };
         plan_snapshot(&self.connection, &options).await.unwrap()
     }
@@ -133,6 +146,7 @@ impl Fixture {
     ) -> Vec<ChangeBatch<()>> {
         let options = SnapshotOptions {
             chunk,
+            timeouts: Default::default(),
             batch_rows,
             batch_bytes,
         };

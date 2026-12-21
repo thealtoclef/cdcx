@@ -11,13 +11,13 @@ behind shared core traits, so adding a source does not change how the others are
 ## What it is
 
 - **Bounded and stateless**: `read(start, stop)` returns what changed between two positions, then ends. There is no
-  state store, no scheduler and no background process. Positions are plain values in the source's own form, and
-  the caller keeps them.
+  state store, no scheduler and no background process. The caller keeps positions as plain values. MySQL file
+  positions include the source UUID so the reader can reject a different server.
 - **Arrow out**: a read yields record batches one at a time, each with rows of a single table and at most
   `batch_rows` rows, plus metadata columns `_cdc_op`, `_cdc_commit_ts`,
   `_cdc_position` and `_cdc_unavailable`. One source type maps to one Arrow type, in snapshots and changes alike.
-- **Snapshots as bounded reads**: a table is planned into chunks along its row identity, and each chunk is read as
-  one bounded query. The caller decides when to take a snapshot and how to spread its chunks.
+- **Snapshots as bounded reads**: a table is planned into chunks along its row identity, and each page of a chunk
+  is read with a bounded query. The caller decides when to take a snapshot and how to spread its chunks.
 - **Row identity from the source**: each table's merge key is read from the source's catalog and marked in every
   batch (`cdcx.identity` field metadata), so a pipeline over many tables needs no configuration per table.
 - **Minimal source impact**: cdcx works with the engine's default configuration and never changes the source. It

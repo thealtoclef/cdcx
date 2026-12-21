@@ -86,6 +86,7 @@ async fn reads_over_tls_verified_against_the_given_ca() {
         &connection,
         PositionOptions {
             kind: PositionKind::File,
+            replica: false,
         },
     )
     .await
@@ -95,6 +96,7 @@ async fn reads_over_tls_verified_against_the_given_ca() {
         &connection,
         PositionOptions {
             kind: PositionKind::File,
+            replica: false,
         },
     )
     .await
@@ -123,6 +125,7 @@ async fn checks_the_certificate_as_the_connection_asks() {
                 &connection,
                 PositionOptions {
                     kind: PositionKind::File,
+                    replica: false,
                 },
             )
             .await

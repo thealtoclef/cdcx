@@ -51,6 +51,44 @@ def read(*, pg: Postgres, name: str, start: str, stop: str, **kwargs: Any) -> po
     )
 
 
+def test_reports_slot_health_without_advancing_it(pg: Postgres) -> None:
+    make_source(pg=pg, name="py_slot_health")
+    before = postgres.slot_health(connection=pg.connection, slot="slot_py_slot_health")
+    assert before is not None
+    assert before["plugin"] == "pgoutput"
+    assert not before["active"]
+    assert before["confirmed_flush_lsn"] is not None
+    pg.sql("INSERT INTO py_slot_health VALUES (1)")
+
+    health = postgres.slot_health(connection=pg.connection, slot="slot_py_slot_health")
+    assert health is not None
+    assert health["retained_wal_bytes"] is not None and health["retained_wal_bytes"] > 0
+    assert health["confirmed_flush_lsn"] == before["confirmed_flush_lsn"]
+    assert postgres.slot_health(connection=pg.connection, slot="slot_py_never_created") is None
+
+
+def test_accepts_snapshot_timeouts_on_planning_and_page_reads(pg: Postgres) -> None:
+    make_source(pg=pg, name="py_bounded_query")
+    pg.sql("INSERT INTO py_bounded_query VALUES (1, 'a')")
+    start = postgres.current_position(pg.connection)
+    (chunk,) = postgres.plan_snapshot(
+        connection=pg.connection,
+        table=("public", "py_bounded_query"),
+        position=start,
+        position_wait=0,
+        lock_timeout=1,
+        statement_timeout=5,
+    )
+    (batch,) = postgres.snapshot(
+        connection=pg.connection,
+        chunk=chunk,
+        position=start,
+        position_wait=0,
+        statement_timeout=5,
+    )
+    assert batch.to_pydict()["id"] == [1]
+
+
 def test_discovers_only_published_tables_and_reports_table_blockers(pg: Postgres) -> None:
     pg.sql(
         """CREATE SCHEMA "discover'pg";

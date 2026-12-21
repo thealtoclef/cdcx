@@ -4,7 +4,9 @@ use cdcx_core::{
     BatchStream, COMMIT_TIMESTAMP_COLUMN, MAX_BATCH_BYTES, OPERATION_COLUMN, POSITION_COLUMN, SnapshotChunk,
     SnapshotPlanOptions, TableRef,
 };
-use cdcx_mysql::{MysqlSnapshot, PositionKind, SnapshotOptions, plan_snapshot};
+use cdcx_mysql::{MysqlSnapshot, PlanOptions, PositionKind, SnapshotOptions, plan_snapshot};
+use mysql_async::prelude::Queryable;
+use std::time::Duration;
 
 use crate::fixture::{DATABASE, Fixture, insert_series, rows};
 
@@ -22,6 +24,61 @@ fn ids(batches: &[cdcx_core::ChangeBatch<()>]) -> Vec<i32> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+#[tokio::test]
+async fn bounds_snapshot_planning_and_page_lock_waits() {
+    let f = Fixture::new(&[
+        "CREATE TABLE locked_snap (id int PRIMARY KEY)",
+        "INSERT INTO locked_snap VALUES (1), (2), (3)",
+    ])
+    .await;
+    let timeouts = cdcx_core::SnapshotTimeouts {
+        lock: Some(Duration::from_secs(1)),
+        statement: Some(Duration::from_secs(4)),
+    };
+    let plan = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new(DATABASE, "locked_snap"),
+            chunk_rows: 100,
+        },
+        timeouts,
+    };
+    let chunk = plan_snapshot(&f.connection, &plan).await.unwrap().remove(0);
+    let options = SnapshotOptions {
+        chunk,
+        batch_rows: 1,
+        batch_bytes: MAX_BATCH_BYTES,
+        timeouts,
+    };
+    let mut snapshot = MysqlSnapshot::start(&f.connection, options.clone()).await.unwrap();
+    let first = snapshot.next_batch().await.unwrap().unwrap();
+    assert_eq!(ids(&[first]), [1]);
+
+    let opts = mysql_async::Opts::from_url(&f.connection).unwrap();
+    let mut writer = mysql_async::Conn::new(opts).await.unwrap();
+    writer.query_drop("LOCK TABLES locked_snap WRITE").await.unwrap();
+    let (plan_error, page_error) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(plan_snapshot(&f.connection, &plan), snapshot.next_batch())
+    })
+    .await
+    .expect("Snapshot queries should time out without the writer releasing the lock");
+    for error in [plan_error.err().unwrap(), page_error.err().unwrap()] {
+        assert!(
+            matches!(error, cdcx_mysql::Error::Mysql { source: mysql_async::Error::Server(e), .. } if e.code == 1205)
+        );
+    }
+    writer.query_drop("UNLOCK TABLES").await.unwrap();
+    writer.disconnect().await.unwrap();
+
+    let chunks = plan_snapshot(&f.connection, &plan).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    let mut snapshot = MysqlSnapshot::start(&f.connection, options).await.unwrap();
+    let mut batches = Vec::new();
+    while let Some(batch) = snapshot.next_batch().await.unwrap() {
+        batches.push(batch);
+    }
+    assert_eq!(ids(&batches), [1, 2, 3]);
 }
 
 #[tokio::test]
@@ -93,9 +150,12 @@ async fn fails_to_plan_a_missing_table_or_one_without_a_primary_key() {
     let f = Fixture::new(&["CREATE TABLE keyless (id int)"]).await;
 
     for (table, expected) in [("missing", "test.missing"), ("keyless", "no primary key")] {
-        let options = SnapshotPlanOptions {
-            table: TableRef::new(DATABASE, table),
-            chunk_rows: 10,
+        let options = PlanOptions {
+            plan: SnapshotPlanOptions {
+                table: TableRef::new(DATABASE, table),
+                chunk_rows: 10,
+            },
+            timeouts: Default::default(),
         };
         let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
         assert!(err.contains(expected), "{err}");
@@ -185,6 +245,7 @@ async fn fails_to_read_a_chunk_once_the_primary_key_changed() {
 
     let options = SnapshotOptions {
         chunk,
+        timeouts: Default::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -295,6 +356,7 @@ async fn holds_no_transaction_between_batches_and_follows_a_table_rebuilt_mid_ch
     let [chunk] = f.plan("snap_short", 1000).await.try_into().unwrap();
     let options = SnapshotOptions {
         chunk,
+        timeouts: Default::default(),
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -340,6 +402,7 @@ async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
     let [chunk] = f.plan("snap_broken", 1000).await.try_into().unwrap();
     let options = SnapshotOptions {
         chunk,
+        timeouts: Default::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -373,6 +436,7 @@ fn chunk_of(chunks: &[SnapshotChunk], name: &str) -> SnapshotChunk {
 async fn start_err(f: &Fixture, chunk: SnapshotChunk) -> String {
     let options = SnapshotOptions {
         chunk,
+        timeouts: Default::default(),
         batch_rows: 10,
         batch_bytes: MAX_BATCH_BYTES,
     };
@@ -536,6 +600,7 @@ async fn fails_a_chunk_whose_partition_was_dropped_between_batches() {
     let chunks = f.plan("dropping", 1000).await;
     let options = SnapshotOptions {
         chunk: chunk_of(&chunks, "p0"),
+        timeouts: Default::default(),
         batch_rows: 2,
         batch_bytes: MAX_BATCH_BYTES,
     };

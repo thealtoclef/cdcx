@@ -42,6 +42,7 @@ async fn plan(
         },
         position,
         position_wait: wait,
+        timeouts: Default::default(),
     };
     plan_snapshot(connection, &options).await
 }
@@ -133,6 +134,10 @@ async fn fails_a_chunk_read_on_a_server_short_of_the_position() {
         chunk,
         position,
         position_wait,
+        timeouts: cdcx_core::SnapshotTimeouts {
+            lock: None,
+            statement: Some(Duration::from_millis(200)),
+        },
         batch_rows: 1000,
         batch_bytes: MAX_BATCH_BYTES,
     };

@@ -1,6 +1,6 @@
 use cdcx::mysql::{
-    DiscoveryOptions, MysqlPosition, MysqlReader, MysqlSnapshot, PositionKind, PositionOptions, ReadOptions,
-    SnapshotOptions, current_position, discover_tables, plan_snapshot,
+    BinlogHealthOptions, DiscoveryOptions, MysqlPosition, MysqlReader, MysqlSnapshot, PlanOptions, PositionKind,
+    PositionOptions, ReadOptions, SnapshotOptions, binlog_health, current_position, discover_tables, plan_snapshot,
 };
 use cdcx::{MAX_BATCH_BYTES, SnapshotPlanOptions, TableRef};
 use pyo3::prelude::*;
@@ -8,7 +8,7 @@ use pyo3_arrow::PyRecordBatch;
 
 use crate::glue::{
     ChangeItem, Chunk, ChunkArgument, DEFAULT_BATCH_ROWS, DEFAULT_CHUNK_ROWS, DiscoveredTables, change_item,
-    discovered_tables, next_batch, table_refs,
+    discovered_tables, next_batch, snapshot_timeouts, table_refs,
 };
 use crate::{AsyncRuntime, CdcxError, to_py_err};
 
@@ -22,18 +22,44 @@ pub(crate) fn mysql_discover_tables(py: Python<'_>, connection: &str, schema: St
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, connection, kind))]
-pub(crate) fn mysql_current_position(py: Python<'_>, connection: &str, kind: &str) -> PyResult<String> {
+#[pyo3(signature = (*, connection, kind, replica=false))]
+pub(crate) fn mysql_current_position(py: Python<'_>, connection: &str, kind: &str, replica: bool) -> PyResult<String> {
     let options = PositionOptions {
         kind: parse_kind(kind)?,
+        replica,
     };
     let runtime = AsyncRuntime::new()?;
     let position = runtime.run(py, current_position(connection, options))?;
     Ok(position.to_string())
 }
 
+#[derive(IntoPyObject)]
+pub(crate) struct BinlogHealthInfo {
+    backlog_bytes: Option<u64>,
+}
+
+/// Checks a saved binlog position without reading the stream or changing the source.
 #[pyfunction]
-#[pyo3(signature = (*, connection, tables, start, stop, server_id, batch_rows=DEFAULT_BATCH_ROWS, batch_bytes=MAX_BATCH_BYTES))]
+#[pyo3(signature = (*, connection, position, replica=false))]
+pub(crate) fn mysql_binlog_health(
+    py: Python<'_>,
+    connection: &str,
+    position: &str,
+    replica: bool,
+) -> PyResult<BinlogHealthInfo> {
+    let options = BinlogHealthOptions {
+        position: parse_position(position)?,
+        replica,
+    };
+    let runtime = AsyncRuntime::new()?;
+    let health = runtime.run(py, binlog_health(connection, &options))?;
+    Ok(BinlogHealthInfo {
+        backlog_bytes: health.backlog_bytes,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (*, connection, tables, start, stop, server_id, replica=false, batch_rows=DEFAULT_BATCH_ROWS, batch_bytes=MAX_BATCH_BYTES))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mysql_read(
     py: Python<'_>,
@@ -42,6 +68,7 @@ pub(crate) fn mysql_read(
     start: &str,
     stop: &str,
     server_id: u32,
+    replica: bool,
     batch_rows: usize,
     batch_bytes: usize,
 ) -> PyResult<MysqlChanges> {
@@ -50,6 +77,7 @@ pub(crate) fn mysql_read(
         start: parse_position(start)?,
         stop: parse_position(stop)?,
         server_id,
+        replica,
         batch_rows,
         batch_bytes,
     };
@@ -94,16 +122,21 @@ impl MysqlChanges {
 
 /// Plans a table's snapshot as a list of chunks, each a dict of plain values the caller can store as JSON.
 #[pyfunction]
-#[pyo3(signature = (*, connection, table, chunk_rows=DEFAULT_CHUNK_ROWS))]
+#[pyo3(signature = (*, connection, table, chunk_rows=DEFAULT_CHUNK_ROWS, lock_timeout=None, statement_timeout=None))]
 pub(crate) fn mysql_plan_snapshot(
     py: Python<'_>,
     connection: &str,
     table: (String, String),
     chunk_rows: u64,
+    lock_timeout: Option<f64>,
+    statement_timeout: Option<f64>,
 ) -> PyResult<Vec<Chunk>> {
-    let options = SnapshotPlanOptions {
-        table: TableRef::new(table.0, table.1),
-        chunk_rows,
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new(table.0, table.1),
+            chunk_rows,
+        },
+        timeouts: snapshot_timeouts(lock_timeout, statement_timeout)?,
     };
     let runtime = AsyncRuntime::new()?;
     let chunks = runtime.run(py, plan_snapshot(connection, &options))?;
@@ -111,16 +144,19 @@ pub(crate) fn mysql_plan_snapshot(
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, connection, chunk, batch_rows=DEFAULT_BATCH_ROWS, batch_bytes=MAX_BATCH_BYTES))]
+#[pyo3(signature = (*, connection, chunk, batch_rows=DEFAULT_BATCH_ROWS, batch_bytes=MAX_BATCH_BYTES, lock_timeout=None, statement_timeout=None))]
 pub(crate) fn mysql_snapshot(
     py: Python<'_>,
     connection: &str,
     chunk: ChunkArgument,
     batch_rows: usize,
     batch_bytes: usize,
+    lock_timeout: Option<f64>,
+    statement_timeout: Option<f64>,
 ) -> PyResult<MysqlSnapshotRows> {
     let options = SnapshotOptions {
         chunk: chunk.try_into()?,
+        timeouts: snapshot_timeouts(lock_timeout, statement_timeout)?,
         batch_rows,
         batch_bytes,
     };

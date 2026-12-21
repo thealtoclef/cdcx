@@ -14,10 +14,10 @@ use mysql_common::collations::{Collation, CollationId};
 
 use crate::ddl::{ColumnChange, Ddl, is_statement_change, parse_ddl};
 use crate::history::{TableHistory, TableState};
-use crate::position::{BinlogFile, Gtid, GtidSet, MysqlPosition, PositionKind, gtid_of};
+use crate::position::{BinlogFile, FilePosition, Gtid, GtidSet, MysqlPosition, PositionKind, gtid_of};
 use crate::session::{
-    check_server, check_start_available, connect, disconnect, parse_opts, read_binlog_files, read_position,
-    read_relations, read_status,
+    check_replica, check_server, check_server_uuid, check_start_available, connect, disconnect, parse_opts,
+    read_binlog_ends, read_position, read_relations, read_server_uuid, read_status,
 };
 use crate::table::{Relation, TableBuffer};
 use crate::types::{Cell, MysqlType, row_size};
@@ -42,6 +42,8 @@ pub struct ReadOptions {
     pub start: MysqlPosition,
     /// the read ends once every transaction before it was read; the same kind as `start`
     pub stop: MysqlPosition,
+    /// Require a replica server to log the changes it applies from its source.
+    pub replica: bool,
     /// the replica id the read registers with: unique among the server's replicas and the reads running at once,
     /// and not the server's own
     pub server_id: u32,
@@ -55,6 +57,8 @@ pub struct ReadOptions {
 #[derive(Debug, Clone, Copy)]
 pub struct PositionOptions {
     pub kind: PositionKind,
+    /// Require a replica server to log the changes it applies from its source.
+    pub replica: bool,
 }
 
 /// The server's current end of the binlog, of the kind asked for: a read that stops there reads every transaction
@@ -63,12 +67,52 @@ pub async fn current_position(connection: &str, options: PositionOptions) -> Res
     let kind = options.kind;
     let opts = parse_opts(connection)?;
     let mut conn = connect(&opts).await?;
-    let position = match check_server(&mut conn, kind).await {
+    let position = match check_server(&mut conn, kind, options.replica).await {
         Ok(()) => read_position(&mut conn, kind).await,
         Err(err) => Err(err),
     };
     disconnect(conn).await;
     position
+}
+
+/// The checkpoint and server to validate with `binlog_health`.
+#[derive(Debug, Clone)]
+pub struct BinlogHealthOptions {
+    pub position: MysqlPosition,
+    /// Require a replica server to log the changes it applies from its source.
+    pub replica: bool,
+}
+
+/// A validated checkpoint's distance from the end of the binlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinlogHealth {
+    /// Estimated remaining bytes for a file position, or `None` for a GTID set.
+    pub backlog_bytes: Option<u64>,
+}
+
+/// Validates a checkpoint against the server's binlog metadata without streaming any events.
+pub async fn binlog_health(connection: &str, options: &BinlogHealthOptions) -> Result<BinlogHealth> {
+    let opts = parse_opts(connection)?;
+    let mut conn = connect(&opts).await?;
+    let checked = async {
+        let start = &options.position;
+        check_server(&mut conn, start.kind(), options.replica).await?;
+        match start {
+            MysqlPosition::File(position) => {
+                let actual_uuid = read_server_uuid(&mut conn).await?;
+                check_server_uuid(&position.server_uuid, &actual_uuid)?;
+            }
+            MysqlPosition::Gtid(set) => {
+                let (_, executed) = read_status(&mut conn).await?;
+                check_executed(set, &executed)?;
+            }
+        }
+        let backlog_bytes = check_start_available(&mut conn, start, true).await?;
+        Ok(BinlogHealth { backlog_bytes })
+    }
+    .await;
+    disconnect(conn).await;
+    checked
 }
 
 /// Reads the changes in a MySQL binlog between two positions as Arrow batches.
@@ -165,7 +209,13 @@ impl MysqlReader {
         }
         // a GTID range is checked on the server, after the start: a start from another history fails naming what it
         // holds that the server never had, not as out of order with a stop read from the server
-        if options.start.kind() == PositionKind::File {
+        if let (MysqlPosition::File(start), MysqlPosition::File(stop)) = (&options.start, &options.stop) {
+            if start.server_uuid != stop.server_uuid {
+                return Err(Error::FileRangeServers {
+                    start_uuid: start.server_uuid.clone(),
+                    stop_uuid: stop.server_uuid.clone(),
+                });
+            }
             check_range(&options)?;
         }
         BatchSize {
@@ -178,16 +228,22 @@ impl MysqlReader {
         let checked = check_source(&mut conn, &options).await;
         disconnect(conn).await;
         let catalog = checked?;
+        let source = BinlogSource {
+            opts: &opts,
+            server_id: options.server_id,
+            server_uuid: &catalog.server_uuid,
+            replica: options.replica,
+        };
 
         // a start covers every XA transaction prepared before it and committed after it: a start the read did not
         // return, such as one read from the server while a transaction was prepared, is moved before such prepares
         let mut start = options.start.clone();
         let ddl = loop {
-            let scanned = scan_ddl(&opts, options.server_id, &start, &catalog.after).await?;
+            let scanned = scan_ddl(&source, &start, &catalog.after).await?;
             if scanned.prepares.is_empty() && scanned.lone_commits.is_empty() {
                 break scanned.ddl;
             }
-            let prepares = locate_prepares(&opts, options.server_id, &start, &scanned).await?;
+            let prepares = locate_prepares(&source, &start, &scanned).await?;
             let count = prepares.len();
             start = cover_prepares(&start, prepares)?;
             tracing::info!(
@@ -221,11 +277,11 @@ impl MysqlReader {
             })?;
             return Err(Error::TableDropped {
                 table: history.requested.to_string(),
-                position: MysqlPosition::File(position.clone()).to_string(),
+                position: source.file_position(position.clone()).to_string(),
             });
         }
 
-        let (stream, file) = open_stream(&opts, options.server_id, &start).await?;
+        let (stream, file) = source.open_stream(&start).await?;
         tracing::info!(
             target: LOG_TARGET,
             start = %options.start,
@@ -391,7 +447,7 @@ impl MysqlReader {
     /// Whether a transaction starting at `begin`, with `gtid`, is past the stop.
     fn reached_stop(&self, begin: &BinlogFile, gtid: Option<&Gtid>) -> bool {
         match &self.options.stop {
-            MysqlPosition::File(stop) => begin.partial_cmp(stop).is_some_and(|order| order.is_ge()),
+            MysqlPosition::File(stop) => begin.partial_cmp(&stop.file).is_some_and(|order| order.is_ge()),
             MysqlPosition::Gtid(stop) => gtid.is_some_and(|(source, number)| !stop.contains(source, *number)),
         }
     }
@@ -545,10 +601,10 @@ impl MysqlReader {
         self.commits += 1;
         match &mut self.position {
             MysqlPosition::File(position) => {
-                *position = BinlogFile {
-                    file: self.file.clone(),
-                    offset: u64::from(log_pos),
+                if position.file.file != self.file {
+                    position.file.file.clone_from(&self.file);
                 }
+                position.file.offset = u64::from(log_pos);
             }
             MysqlPosition::Gtid(set) => {
                 if let Some((source, number)) = transaction.gtid {
@@ -954,43 +1010,59 @@ struct Catalog {
     before_key: u64,
     /// the end of the binlog after the catalog read: no DDL after it shows in the catalog
     after: BinlogFile,
+    server_uuid: String,
 }
 
 /// Checks the server, the positions and the requested tables, and reads the tables' columns.
 async fn check_source(conn: &mut mysql_async::Conn, options: &ReadOptions) -> Result<Catalog> {
-    let kind = options.start.kind();
-    check_server(conn, kind).await?;
+    check_server(conn, options.start.kind(), options.replica).await?;
+    let server_uuid = read_server_uuid(conn).await?;
+    if let MysqlPosition::File(start) = &options.start {
+        check_server_uuid(&start.server_uuid, &server_uuid)?;
+    }
     let (before, executed) = read_status(conn).await?;
     if let MysqlPosition::Gtid(start) = &options.start {
-        // MySQL's dump checks only the transactions of the server itself, and streams past the others
-        let missing = start.difference(&executed);
-        if !missing.is_empty() {
-            return Err(Error::StartNotExecuted {
-                start: options.start.to_string(),
-                missing: missing.to_string(),
-            });
-        }
+        check_executed(start, &executed)?;
         check_range(options)?;
     }
-    check_start_available(conn, &options.start).await?;
+    check_start_available(conn, &options.start, false).await?;
     let relations = read_relations(conn, &options.tables).await?;
     let (after, set) = read_status(conn).await?;
-    let current = match kind {
-        PositionKind::File => MysqlPosition::File(after.clone()),
-        PositionKind::Gtid => MysqlPosition::Gtid(set),
-    };
     // the stream reaches a stop past the end of the binlog only once the server writes up to it
-    if options.stop.partial_cmp(&current).is_none_or(|order| order.is_gt()) {
+    let current = match &options.stop {
+        MysqlPosition::File(stop) if stop.file.partial_cmp(&after).is_none_or(|order| order.is_gt()) => {
+            Some(format!("file:{server_uuid}:{after}"))
+        }
+        MysqlPosition::Gtid(stop) if stop.partial_cmp(&set).is_none_or(|order| order.is_gt()) => {
+            Some(format!("gtid:{set}"))
+        }
+        _ => None,
+    };
+    if let Some(current) = current {
         return Err(Error::StopAhead {
             stop: options.stop.to_string(),
-            current: current.to_string(),
+            current,
         });
     }
     Ok(Catalog {
         relations,
         before_key: before.as_u64()?,
         after,
+        server_uuid,
     })
+}
+
+/// MySQL's GTID dump checks only transactions of the server itself, and streams past the others.
+fn check_executed(start: &GtidSet, executed: &GtidSet) -> Result<()> {
+    let missing = start.difference(executed);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::StartNotExecuted {
+            start: format!("gtid:{start}"),
+            missing: missing.to_string(),
+        })
+    }
 }
 
 /// Fails unless the start is at or before the stop.
@@ -1004,26 +1076,57 @@ fn check_range(options: &ReadOptions) -> Result<()> {
     }
 }
 
-/// Streams the binlog from `start`, without blocking at its end.
-async fn open_stream(
-    opts: &mysql_async::Opts,
+/// The connections for one read must agree with the catalog on the binlog coordinate space, including when a
+/// GTID read uses native file offsets for DDL and XA lookups.
+struct BinlogSource<'a> {
+    opts: &'a mysql_async::Opts,
     server_id: u32,
-    start: &MysqlPosition,
-) -> Result<(BinlogStream, String)> {
-    let conn = connect(opts).await?;
-    let request = BinlogStreamRequest::new(server_id).with_non_blocking();
-    let (request, file) = match start {
-        MysqlPosition::File(start) => (
-            request.with_filename(start.file.as_bytes()).with_pos(start.offset),
-            start.file.clone(),
-        ),
-        MysqlPosition::Gtid(start) => (request.with_gtid().with_gtid_set(start.to_sids()?), String::new()),
-    };
-    let stream = conn.get_binlog_stream(request).await.map_err(|source| Error::Mysql {
-        context: "requesting the binlog stream".to_owned(),
-        source,
-    })?;
-    Ok((stream, file))
+    server_uuid: &'a str,
+    replica: bool,
+}
+
+impl BinlogSource<'_> {
+    fn file_position(&self, file: BinlogFile) -> MysqlPosition {
+        MysqlPosition::File(FilePosition {
+            file,
+            server_uuid: self.server_uuid.to_owned(),
+        })
+    }
+
+    async fn connect(&self) -> Result<mysql_async::Conn> {
+        let mut conn = connect(self.opts).await?;
+        let checked = async {
+            let actual = read_server_uuid(&mut conn).await?;
+            check_server_uuid(self.server_uuid, &actual)?;
+            check_replica(&mut conn, self.replica).await
+        }
+        .await;
+        if let Err(err) = checked {
+            disconnect(conn).await;
+            return Err(err);
+        }
+        Ok(conn)
+    }
+
+    /// Streams the binlog from `start`, without blocking at its end.
+    async fn open_stream(&self, start: &MysqlPosition) -> Result<(BinlogStream, String)> {
+        let conn = self.connect().await?;
+        let request = BinlogStreamRequest::new(self.server_id).with_non_blocking();
+        let (request, file) = match start {
+            MysqlPosition::File(start) => (
+                request
+                    .with_filename(start.file.file.as_bytes())
+                    .with_pos(start.file.offset),
+                start.file.file.clone(),
+            ),
+            MysqlPosition::Gtid(start) => (request.with_gtid().with_gtid_set(start.to_sids()?), String::new()),
+        };
+        let stream = conn.get_binlog_stream(request).await.map_err(|source| Error::Mysql {
+            context: "requesting the binlog stream".to_owned(),
+            source,
+        })?;
+        Ok((stream, file))
+    }
 }
 
 /// Holds an XA transaction's rows until it commits. `batch_bytes` caps what a read holds as it caps a batch: past
@@ -1086,20 +1189,15 @@ struct ScannedDdl {
 /// A GTID start may hold transactions written after ones it lacks, as a start with a gap does. The dump skips
 /// them, and with them any DDL they hold that rows the read yields precede, so each region the dump skipped after
 /// the first transaction it sent is read again by file position, for its DDL only.
-async fn scan_ddl(
-    opts: &mysql_async::Opts,
-    server_id: u32,
-    start: &MysqlPosition,
-    end: &BinlogFile,
-) -> Result<ScannedDdl> {
+async fn scan_ddl(source: &BinlogSource<'_>, start: &MysqlPosition, end: &BinlogFile) -> Result<ScannedDdl> {
     let end_key = end.as_u64()?;
-    let scan = scan_stream(opts, server_id, start, end_key, true).await?;
+    let scan = scan_stream(source, start, end_key, true).await?;
     let mut ddl = scan.ddl;
     let mut skipped_xa = Vec::new();
     for (from, to) in scan.skipped {
         let to_key = to.as_u64()?.min(end_key);
         if from.as_u64()? < to_key {
-            let region = scan_stream(opts, server_id, &MysqlPosition::File(from), to_key, true).await?;
+            let region = scan_stream(source, &source.file_position(from), to_key, true).await?;
             ddl.extend(region.ddl);
             skipped_xa.extend(region.xa);
         }
@@ -1118,8 +1216,7 @@ async fn scan_ddl(
 /// dump skipped, or before the first transaction the read receives, in the binlog files before it, nearest first.
 /// A prepare the binlog no longer holds fails the read.
 async fn locate_prepares(
-    opts: &mysql_async::Opts,
-    server_id: u32,
+    source: &BinlogSource<'_>,
     start: &MysqlPosition,
     scanned: &ScannedDdl,
 ) -> Result<Vec<(String, TransactionAt)>> {
@@ -1133,34 +1230,34 @@ async fn locate_prepares(
         position: commit.to_string(),
     };
     let anchor = match start {
-        MysqlPosition::File(start) => start.clone(),
+        MysqlPosition::File(start) => start.file.clone(),
         MysqlPosition::Gtid(_) => scanned.first_sent.clone().ok_or_else(|| Error::Protocol {
             position: first.1.to_string(),
             message: "an XA COMMIT the dump sent before any transaction".to_owned(),
         })?,
     };
-    let mut conn = connect(opts).await?;
-    let files = read_binlog_files(&mut conn).await;
+    let mut conn = source.connect().await?;
+    let files = read_binlog_ends(&mut conn).await;
     disconnect(conn).await;
     let files = files?;
     // the server purged the file since the read checked its start
     let last = files
         .iter()
-        .position(|file| *file == anchor.file)
+        .position(|end| end.file == anchor.file)
         .ok_or_else(|| missing(&first))?;
     for index in (0..=last).rev() {
         let bound = match files.get(index + 1) {
             Some(next) if index < last => BinlogFile {
-                file: next.clone(),
+                file: next.file.clone(),
                 offset: 0,
             },
             _ => anchor.clone(),
         };
-        let region_start = MysqlPosition::File(BinlogFile {
-            file: files[index].clone(),
+        let region_start = source.file_position(BinlogFile {
+            file: files[index].file.clone(),
             offset: FILE_START,
         });
-        let region = scan_stream(opts, server_id, &region_start, bound.as_u64()?, false).await?;
+        let region = scan_stream(source, &region_start, bound.as_u64()?, false).await?;
         take_prepares(&region.xa, &mut wanted, &mut found)?;
         if wanted.is_empty() {
             break;
@@ -1206,7 +1303,10 @@ fn cover<'a>(position: &MysqlPosition, prepares: impl IntoIterator<Item = &'a Tr
         return position.clone();
     };
     match position {
-        MysqlPosition::File(_) => MysqlPosition::File(first.clone()),
+        MysqlPosition::File(position) => MysqlPosition::File(FilePosition {
+            file: first.clone(),
+            server_uuid: position.server_uuid.clone(),
+        }),
         MysqlPosition::Gtid(set) => {
             let mut held = GtidSet::default();
             for (source, number) in prepares.filter_map(|(_, gtid)| gtid.clone()) {
@@ -1231,13 +1331,12 @@ struct DdlScan {
 /// Streams the binlog from `start` up to `end_key` for its table DDL when `collect_ddl`, its XA transactions, and
 /// the regions a GTID dump skipped.
 async fn scan_stream(
-    opts: &mysql_async::Opts,
-    server_id: u32,
+    source: &BinlogSource<'_>,
     start: &MysqlPosition,
     end_key: u64,
     collect_ddl: bool,
 ) -> Result<DdlScan> {
-    let (mut stream, mut file) = open_stream(opts, server_id, start).await?;
+    let (mut stream, mut file) = source.open_stream(start).await?;
     let mut scan = DdlScan {
         ddl: Vec::new(),
         skipped: Vec::new(),

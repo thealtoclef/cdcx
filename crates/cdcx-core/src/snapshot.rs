@@ -11,6 +11,7 @@
 //! worth of rows further on. It reads a chunk itself, after [`check_chunk_key`].
 
 use std::future::Future;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,14 @@ pub struct SnapshotPlanOptions {
     pub table: TableRef,
     /// rows per chunk, counted when planning
     pub chunk_rows: u64,
+}
+
+/// Per-lock and per-statement timeouts for snapshot planning and page reads.
+/// `None` leaves the session setting unchanged. An explicit timeout must be positive.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SnapshotTimeouts {
+    pub lock: Option<Duration>,
+    pub statement: Option<Duration>,
 }
 
 /// A column of a table's row identity.

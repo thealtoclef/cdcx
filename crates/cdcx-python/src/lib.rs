@@ -75,12 +75,14 @@ fn _cdcx(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(postgres::postgres_discover_tables, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_prepare, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_drop_slot, module)?)?;
+    module.add_function(wrap_pyfunction!(postgres::postgres_slot_health, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_current_position, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_read, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_plan_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(postgres::postgres_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(mysql::mysql_discover_tables, module)?)?;
     module.add_function(wrap_pyfunction!(mysql::mysql_current_position, module)?)?;
+    module.add_function(wrap_pyfunction!(mysql::mysql_binlog_health, module)?)?;
     module.add_function(wrap_pyfunction!(mysql::mysql_read, module)?)?;
     module.add_function(wrap_pyfunction!(mysql::mysql_plan_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(mysql::mysql_snapshot, module)?)?;

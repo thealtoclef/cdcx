@@ -9,12 +9,14 @@ from cdcx._cdcx import postgres_drop_slot as drop_slot
 from cdcx._cdcx import postgres_plan_snapshot as plan_snapshot
 from cdcx._cdcx import postgres_prepare as prepare
 from cdcx._cdcx import postgres_read as read
+from cdcx._cdcx import postgres_slot_health as slot_health
 from cdcx._cdcx import postgres_snapshot as snapshot
-from cdcx._types import SnapshotChunk
+from cdcx._types import SlotHealth, SnapshotChunk
 
 __all__ = [
     "PostgresChanges",
     "PostgresSnapshot",
+    "SlotHealth",
     "SnapshotChunk",
     "current_position",
     "discover_tables",
@@ -22,5 +24,6 @@ __all__ = [
     "plan_snapshot",
     "prepare",
     "read",
+    "slot_health",
     "snapshot",
 ]

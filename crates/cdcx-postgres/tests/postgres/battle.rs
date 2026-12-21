@@ -184,6 +184,7 @@ async fn reads_special_characters_and_identifiers_alike_in_changes_and_snapshots
             },
             position: f.position().await,
             position_wait: Duration::ZERO,
+            timeouts: Default::default(),
         },
     )
     .await

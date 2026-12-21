@@ -1,5 +1,5 @@
 use cdcx_core::BatchStream;
-use cdcx_postgres::{Lsn, PostgresReader};
+use cdcx_postgres::{Lsn, PostgresReader, SlotHealthOptions, slot_health};
 
 use crate::fixture::{Fixture, rows};
 
@@ -195,6 +195,39 @@ async fn fails_on_a_stop_past_the_end_of_the_wal() {
 }
 
 #[tokio::test]
+async fn probes_live_and_missing_slots_without_confirming_wal() {
+    let f = Fixture::new("slot_health", &["CREATE TABLE slot_health (id int PRIMARY KEY)"]).await;
+    f.publish(&["slot_health"]).await;
+    let options = SlotHealthOptions { slot: f.slot() };
+    let confirmed = f.confirmed_flush().await;
+    f.execute("INSERT INTO slot_health VALUES (1)").await;
+    let stop = f.position().await;
+    assert!(stop > confirmed);
+
+    let health = slot_health(&f.connection, &options).await.unwrap().unwrap();
+    assert!(!health.active);
+    assert_eq!(health.plugin.as_deref(), Some("pgoutput"));
+    assert_eq!(health.confirmed_flush_lsn, Some(confirmed));
+    assert!(health.restart_lsn.is_some_and(|restart| restart <= confirmed));
+    assert!(health.retained_wal_bytes.is_some_and(|bytes| bytes > 0));
+    assert_eq!(health.invalidation_reason, None);
+
+    let reader = PostgresReader::start(&f.connection, f.options(&["slot_health"], confirmed, stop))
+        .await
+        .unwrap();
+    let active = slot_health(&f.connection, &options).await.unwrap().unwrap();
+    assert!(active.active);
+    assert_eq!(active.confirmed_flush_lsn, Some(confirmed));
+    assert_eq!(f.confirmed_flush().await, confirmed);
+    drop(reader);
+
+    let missing = SlotHealthOptions {
+        slot: "missing_slot".to_owned(),
+    };
+    assert!(slot_health(&f.connection, &missing).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn fails_on_an_invalidated_slot() {
     let f = Fixture::new("lost", &["CREATE TABLE lost (id int PRIMARY KEY)"]).await;
     f.publish(&["lost"]).await;
@@ -214,8 +247,14 @@ async fn fails_on_an_invalidated_slot() {
     let err = f.read_err(f.options(&["lost"], start, stop)).await;
 
     assert!(err.contains("slot_lost") && err.contains("invalidated"), "{err}");
+    let options = SlotHealthOptions { slot: f.slot() };
+    let health = slot_health(&f.connection, &options).await.unwrap().unwrap();
+    assert!(!health.active);
+    assert_eq!(health.wal_status.as_deref(), Some("lost"));
+    assert_eq!(health.safe_wal_size, None);
     // Postgres names the cause from 17 on; before, only that the slot is lost
     if f.server_version().await >= 170_000 {
         assert!(err.contains("wal_removed"), "{err}");
+        assert_eq!(health.invalidation_reason.as_deref(), Some("wal_removed"));
     }
 }

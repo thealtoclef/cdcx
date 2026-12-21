@@ -204,6 +204,7 @@ impl Fixture {
             },
             position: self.position().await,
             position_wait: Duration::ZERO,
+            timeouts: Default::default(),
         };
         plan_snapshot(&self.connection, &options).await.unwrap()
     }
@@ -218,6 +219,7 @@ impl Fixture {
             chunk,
             position: self.position().await,
             position_wait: Duration::ZERO,
+            timeouts: Default::default(),
             batch_rows,
             batch_bytes,
         };
@@ -271,6 +273,7 @@ impl Standby {
             },
             position,
             position_wait: Duration::ZERO,
+            timeouts: Default::default(),
         };
         let mut batches = Vec::new();
         for chunk in plan_snapshot(&self.connection, &plan).await.unwrap() {
@@ -285,6 +288,7 @@ impl Standby {
             chunk,
             position,
             position_wait: Duration::ZERO,
+            timeouts: Default::default(),
             batch_rows: 1000,
             batch_bytes: MAX_BATCH_BYTES,
         };

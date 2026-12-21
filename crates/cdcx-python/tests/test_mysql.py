@@ -85,7 +85,7 @@ def test_reads_changes_as_pyarrow_batches_and_chains_positions(my: Mysql) -> Non
     assert isinstance(batch, pa.RecordBatch)
     assert batch.to_pydict()["_cdc_op"] == ["insert", "insert", "update", "delete"]
     assert batch.to_pydict()["name"] == ["a", "b", "c", "b"]
-    assert position.startswith("file:")
+    assert position.split(":")[1] == my.sql("SELECT @@server_uuid")
     assert changes.position == stop
     assert [field.name for field in batch.schema if (field.metadata or {}).get(b"cdcx.identity") == b"true"] == ["id"]
 
@@ -94,21 +94,40 @@ def test_reads_changes_as_pyarrow_batches_and_chains_positions(my: Mysql) -> Non
     again = mysql.read(
         connection=my.connection,
         tables=[("test", "py_basic")],
-        start=changes.position,
+        start=json.loads(json.dumps(position)),
         stop=later,
         server_id=SERVER_ID,
     )
     assert [b.to_pydict()["id"] for _, b, _ in again] == [[3]]
 
 
+def test_reports_file_backlog_and_rejects_unverified_positions(my: Mysql) -> None:
+    my.sql("CREATE TABLE py_binlog_health (id int PRIMARY KEY)")
+    start = mysql.current_position(connection=my.connection, kind="file", replica=True)
+    my.sql("INSERT INTO py_binlog_health VALUES (1)")
+    stop = mysql.current_position(connection=my.connection, kind="file")
+
+    assert mysql.binlog_health(connection=my.connection, position=stop)["backlog_bytes"] == 0
+    backlog = mysql.binlog_health(connection=my.connection, position=start, replica=True)["backlog_bytes"]
+    assert backlog is not None and backlog > 0
+
+    _, _, raw = start.split(":", 2)
+    with pytest.raises(cdcx.CdcxError, match="UUID"):
+        mysql.binlog_health(connection=my.connection, position=f"file:{raw}")
+
+
 def test_snapshots_a_table_through_json_stored_chunks(my: Mysql) -> None:
     my.sql("CREATE TABLE py_snap (id int PRIMARY KEY, name varchar(10))")
     my.sql("INSERT INTO py_snap VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')")
 
-    chunks = mysql.plan_snapshot(connection=my.connection, table=("test", "py_snap"), chunk_rows=2)
+    chunks = mysql.plan_snapshot(
+        connection=my.connection, table=("test", "py_snap"), chunk_rows=2, lock_timeout=1, statement_timeout=5
+    )
     stored = [json.loads(json.dumps(chunk)) for chunk in chunks]
     batches = [
-        batch for chunk in stored for batch in mysql.snapshot(connection=my.connection, chunk=chunk, batch_rows=10)
+        batch
+        for chunk in stored
+        for batch in mysql.snapshot(connection=my.connection, chunk=chunk, batch_rows=10, statement_timeout=5)
     ]
 
     assert len(chunks) == 3

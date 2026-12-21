@@ -46,6 +46,14 @@ pub enum Error {
     #[error("Snapshot chunk size must be at least one row")]
     InvalidChunkRows,
 
+    #[error("Snapshot {kind} timeout must be between {min:?} and {max:?}, got {timeout:?}")]
+    InvalidSnapshotTimeout {
+        kind: &'static str,
+        timeout: std::time::Duration,
+        min: std::time::Duration,
+        max: std::time::Duration,
+    },
+
     /// `identity` names what the table lacks, as its source defines a row identity
     #[error(
         "Table {table} has no {identity}, so its rows cannot be identified: a snapshot splits a table by its row \

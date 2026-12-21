@@ -31,6 +31,17 @@ pub enum Error {
     )]
     PositionKinds { start: String, stop: String },
 
+    #[error("Start and stop file positions have different server UUIDs ({start_uuid} and {stop_uuid})")]
+    FileRangeServers { start_uuid: String, stop_uuid: String },
+
+    #[error(
+        "MySQL server UUID {actual} does not match expected UUID {expected}: binlog file coordinates are server-local"
+    )]
+    ServerUuidMismatch { expected: String, actual: String },
+
+    #[error("Start position {start} is past the available binlog data ending at {end}")]
+    StartAhead { start: String, end: String },
+
     #[error(
         "Stop position {stop} is past the server's current binlog position {current}: a read ends only at a \
          position the server has written; read the stop position from the server"

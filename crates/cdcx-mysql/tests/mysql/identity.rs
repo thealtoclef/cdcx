@@ -1,7 +1,7 @@
 //! a table's row identity: its primary key, or the unique index InnoDB clusters a table without one on
 
 use cdcx_core::{SnapshotPlanOptions, TableRef};
-use cdcx_mysql::{PositionKind, plan_snapshot};
+use cdcx_mysql::{PlanOptions, PositionKind, plan_snapshot};
 
 use crate::fixture::{DATABASE, Fixture, all, identity, rows};
 
@@ -131,9 +131,12 @@ async fn fails_on_a_table_whose_unique_indexes_cannot_identify_a_row() {
     let start = f.position(PositionKind::File).await;
 
     let read = f.read_err(f.options(&["keyless"], start.clone(), start)).await;
-    let options = SnapshotPlanOptions {
-        table: TableRef::new(DATABASE, "keyless"),
-        chunk_rows: 10,
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new(DATABASE, "keyless"),
+            chunk_rows: 10,
+        },
+        timeouts: Default::default(),
     };
     let plan = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
 

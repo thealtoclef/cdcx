@@ -304,12 +304,20 @@ impl FromStr for GtidSet {
     }
 }
 
-/// Where a read starts or stops: a binlog file and offset, which works with MySQL's defaults, or a GTID set, which
-/// needs `gtid_mode=ON` and carries over to another server after a failover. Written with its kind first
-/// (`file:binlog.000003:1234`, `gtid:uuid:1-5`), so the text form names the kind it parses back to.
+/// Native binlog coordinates together with the UUID of the server that wrote them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FilePosition {
+    pub file: BinlogFile,
+    /// The server's `@@GLOBAL.server_uuid`, in its lowercase hyphenated form.
+    pub server_uuid: String,
+}
+
+/// Where a read starts or stops: a file position tied to the server that wrote it, or a GTID set, which needs
+/// `gtid_mode=ON` and can carry over to another server after a failover. Written with its kind first:
+/// `file:<server-uuid>:binlog.000003:1234` or `gtid:<server-uuid>:1-5`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MysqlPosition {
-    File(BinlogFile),
+    File(FilePosition),
     Gtid(GtidSet),
 }
 
@@ -332,7 +340,9 @@ impl MysqlPosition {
 impl PartialOrd for MysqlPosition {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
-            (Self::File(mine), Self::File(theirs)) => mine.partial_cmp(theirs),
+            (Self::File(mine), Self::File(theirs)) if mine.server_uuid == theirs.server_uuid => {
+                mine.file.partial_cmp(&theirs.file)
+            }
             (Self::Gtid(mine), Self::Gtid(theirs)) => mine.partial_cmp(theirs),
             _ => None,
         }
@@ -342,7 +352,7 @@ impl PartialOrd for MysqlPosition {
 impl fmt::Display for MysqlPosition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::File(file) => write!(f, "file:{file}"),
+            Self::File(position) => write!(f, "file:{}:{}", position.server_uuid, position.file),
             Self::Gtid(set) => write!(f, "gtid:{set}"),
         }
     }
@@ -353,7 +363,25 @@ impl FromStr for MysqlPosition {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text.split_once(':') {
-            Some(("file", file)) => Ok(Self::File(file.parse()?)),
+            Some(("file", position)) => {
+                let (uuid, file) = position
+                    .split_once(':')
+                    .filter(|(uuid, _)| {
+                        uuid.len() == 36
+                            && [8, 13, 18, 23].into_iter().all(|i| uuid.as_bytes()[i] == b'-')
+                            && parse_uuid(uuid).is_some()
+                    })
+                    .ok_or_else(|| Error::InvalidPosition {
+                        text: text.to_owned(),
+                        message:
+                            "a file position must include its server UUID: `file:<server-uuid>:<filename>:<offset>`"
+                                .to_owned(),
+                    })?;
+                Ok(Self::File(FilePosition {
+                    file: file.parse()?,
+                    server_uuid: uuid.to_ascii_lowercase(),
+                }))
+            }
             Some(("gtid", set)) => Ok(Self::Gtid(set.parse()?)),
             _ => Err(Error::InvalidPosition {
                 text: text.to_owned(),
@@ -375,14 +403,18 @@ mod tests {
     const OTHER: &str = "4e11fa47-71ca-11e1-9e33-c80aa9429562";
 
     #[test]
-    fn reads_and_writes_a_file_position_ordered_by_sequence_then_offset() {
-        let early: MysqlPosition = "file:binlog.000009:900".parse().unwrap();
-        let late: MysqlPosition = "file:binlog.000010:4".parse().unwrap();
+    fn reads_and_writes_a_file_position_ordered_only_on_its_server() {
+        let early: MysqlPosition = format!("file:{UUID}:binlog.000009:900").parse().unwrap();
+        let late: MysqlPosition = format!("file:{UUID}:binlog.000010:4").parse().unwrap();
+        let elsewhere: MysqlPosition = format!("file:{OTHER}:binlog.000010:4").parse().unwrap();
 
-        assert_eq!(early.to_string(), "file:binlog.000009:900");
+        assert_eq!(early.to_string(), format!("file:{UUID}:binlog.000009:900"));
         assert!(early < late);
+        assert_eq!(late.partial_cmp(&elsewhere), None);
         let MysqlPosition::File(late) = late else { panic!() };
-        assert_eq!(late.as_u64().unwrap(), 10 << 32 | 4);
+        assert_eq!(late.server_uuid, UUID);
+        assert_eq!(late.file.to_string(), "binlog.000010:4");
+        assert_eq!(late.file.as_u64().unwrap(), 10 << 32 | 4);
     }
 
     #[test]
@@ -442,7 +474,9 @@ mod tests {
     #[test]
     fn rejects_a_position_without_its_kind_or_with_a_malformed_value() {
         assert!("binlog.000003:4".parse::<MysqlPosition>().is_err());
-        assert!("file:binlog:4".parse::<MysqlPosition>().is_err());
+        assert!("file:binlog.000003:4".parse::<MysqlPosition>().is_err());
+        assert!("file:not-a-uuid:binlog.000003:4".parse::<MysqlPosition>().is_err());
+        assert!(format!("file:{UUID}:binlog:4").parse::<MysqlPosition>().is_err());
         assert!(format!("gtid:{UUID}:5-3").parse::<MysqlPosition>().is_err());
         assert!("gtid:not-a-uuid:1".parse::<MysqlPosition>().is_err());
     }

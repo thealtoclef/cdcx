@@ -27,6 +27,25 @@ class SnapshotChunk(TypedDict):
     end: list[str | None] | None
 
 
+class BinlogHealth(TypedDict):
+    """A usable MySQL binlog position; the backlog estimate is available only for file positions."""
+
+    backlog_bytes: int | None
+
+
+class SlotHealth(TypedDict):
+    """A PostgreSQL replication slot's status and WAL retention, without acknowledging any WAL."""
+
+    plugin: str | None
+    active: bool
+    restart_lsn: str | None
+    confirmed_flush_lsn: str | None
+    wal_status: str | None
+    safe_wal_size: int | None
+    retained_wal_bytes: int | None
+    invalidation_reason: str | None
+
+
 class SpannerApplicationDefault(TypedDict):
     """A Spanner database, reached with Google's Application Default Credentials."""
 

@@ -6,7 +6,7 @@ use cdcx_core::{DiscoveredTable, Error as CoreError, KeyColumn, TableRef};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Row, Value};
 
-use crate::position::{BinlogFile, GtidSet, MysqlPosition, PositionKind};
+use crate::position::{BinlogFile, FilePosition, GtidSet, MysqlPosition, PositionKind};
 use crate::table::{Relation, RelationColumn};
 use crate::types::MysqlType;
 use crate::{Error, Result};
@@ -128,7 +128,10 @@ pub(crate) fn quote_table_name(table: &TableRef) -> String {
 pub(crate) async fn read_position(conn: &mut Conn, kind: PositionKind) -> Result<MysqlPosition> {
     let (file, set) = read_status(conn).await?;
     Ok(match kind {
-        PositionKind::File => MysqlPosition::File(file),
+        PositionKind::File => MysqlPosition::File(FilePosition {
+            file,
+            server_uuid: read_server_uuid(conn).await?,
+        }),
         PositionKind::Gtid => MysqlPosition::Gtid(set),
     })
 }
@@ -149,84 +152,162 @@ pub(crate) async fn read_status(conn: &mut Conn) -> Result<(BinlogFile, GtidSet)
     Ok((BinlogFile { file, offset }, set))
 }
 
-/// The server settings a read depends on. Each is MySQL's default; a server set otherwise is an error naming the
-/// setting, never a read that loses or misreads changes.
-pub(crate) async fn check_server(conn: &mut Conn, kind: PositionKind) -> Result<()> {
+pub(crate) async fn read_server_uuid(conn: &mut Conn) -> Result<String> {
+    const QUERY: &str = "SELECT @@GLOBAL.server_uuid";
+    let rows = query_rows(conn, QUERY).await?;
+    let row = rows.first().ok_or_else(|| unexpected(QUERY, "no row".to_owned()))?;
+    let mut uuid = required(row, 0, QUERY)?;
+    uuid.make_ascii_lowercase();
+    Ok(uuid)
+}
+
+pub(crate) fn check_server_uuid(expected: &str, actual: &str) -> Result<()> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(Error::ServerUuidMismatch {
+            expected: expected.to_owned(),
+            actual: actual.to_owned(),
+        })
+    }
+}
+
+fn expect_setting(name: &str, value: String, expected: &str, why: &str) -> Result<()> {
+    if value.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(Error::ServerSetting {
+            setting: name.to_owned(),
+            value,
+            expected: expected.to_owned(),
+            why: why.to_owned(),
+        })
+    }
+}
+
+pub(crate) async fn check_replica(conn: &mut Conn, replica: bool) -> Result<()> {
+    if !replica {
+        return Ok(());
+    }
+    const QUERY: &str = "SELECT @@GLOBAL.log_replica_updates";
+    let rows = query_rows(conn, QUERY).await?;
+    let row = rows.first().ok_or_else(|| unexpected(QUERY, "no row".to_owned()))?;
+    expect_setting(
+        "log_replica_updates",
+        required(row, 0, QUERY)?,
+        "1",
+        "a replica must write applied changes to its own binlog",
+    )
+}
+
+/// The server settings a read depends on. A server set otherwise is an error naming the setting, never a read
+/// that loses or misreads changes.
+pub(crate) async fn check_server(conn: &mut Conn, kind: PositionKind, replica: bool) -> Result<()> {
     const QUERY: &str = "SELECT @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image, \
                          @@GLOBAL.binlog_row_value_options, @@GLOBAL.gtid_mode";
     let rows = query_rows(conn, QUERY).await?;
     let row = rows.first().ok_or_else(|| unexpected(QUERY, "no row".to_owned()))?;
     let setting = |index| text(row, index, QUERY).map(Option::unwrap_or_default);
-    let expect = |name: &str, value: String, expected: &str, why: &str| match value.eq_ignore_ascii_case(expected) {
-        true => Ok(()),
-        false => Err(Error::ServerSetting {
-            setting: name.to_owned(),
-            value,
-            expected: expected.to_owned(),
-            why: why.to_owned(),
-        }),
-    };
-    expect("log_bin", setting(0)?, "1", "changes are read from the binlog")?;
-    expect(
+    expect_setting("log_bin", setting(0)?, "1", "changes are read from the binlog")?;
+    expect_setting(
         "binlog_format",
         setting(1)?,
         "ROW",
         "only row events carry the changed rows",
     )?;
-    expect(
+    expect_setting(
         "binlog_row_image",
         setting(2)?,
         "FULL",
         "a change carries every column only in a full row image",
     )?;
-    expect(
+    expect_setting(
         "binlog_row_value_options",
         setting(3)?,
         "",
         "a partial JSON update carries only the change to the document",
     )?;
     if kind == PositionKind::Gtid {
-        expect(
+        expect_setting(
             "gtid_mode",
             setting(4)?,
             "ON",
             "a GTID set names every transaction only when each has a GTID",
         )?;
     }
-    Ok(())
+    check_replica(conn, replica).await
 }
 
-/// The binlog files the server holds, oldest first.
-pub(crate) async fn read_binlog_files(conn: &mut Conn) -> Result<Vec<String>> {
+/// The sizes of the binlog files the server holds, oldest first, as the end position of each file.
+pub(crate) async fn read_binlog_ends(conn: &mut Conn) -> Result<Vec<BinlogFile>> {
     const QUERY: &str = "SHOW BINARY LOGS";
-    let rows = query_rows(conn, QUERY).await?;
-    rows.iter().map(|row| required(row, 0, QUERY)).collect()
+    query_rows(conn, QUERY)
+        .await?
+        .iter()
+        .map(|row| {
+            let mut offset: u64 = row
+                .get_opt(1)
+                .and_then(std::result::Result::ok)
+                .ok_or_else(|| unexpected(QUERY, "the file size is not a number".to_owned()))?;
+            // SHOW BINARY LOGS counts the encryption header, but binlog coordinates do not.
+            if matches!(row.as_ref(2), Some(Value::Bytes(value)) if value.as_slice() == b"Yes") {
+                offset = offset
+                    .checked_sub(512)
+                    .ok_or_else(|| unexpected(QUERY, "an encrypted log is smaller than its header".to_owned()))?;
+            }
+            Ok(BinlogFile {
+                file: required(row, 0, QUERY)?,
+                offset,
+            })
+        })
+        .collect()
 }
 
-/// Fails if the binlog no longer holds the start position: MySQL purged it, so the changes after it are gone.
-pub(crate) async fn check_start_available(conn: &mut Conn, start: &MysqlPosition) -> Result<()> {
+/// Checks that the start is retained and, for a file position, inside its file. When requested, estimates
+/// the number of bytes following a file position from the file sizes, without streaming the binlog.
+pub(crate) async fn check_start_available(
+    conn: &mut Conn,
+    start: &MysqlPosition,
+    measure_backlog: bool,
+) -> Result<Option<u64>> {
     match start {
-        MysqlPosition::File(start) => {
-            let files = read_binlog_files(conn).await?;
-            match files.contains(&start.file) {
-                true => Ok(()),
-                false => Err(Error::StartPurged {
-                    start: MysqlPosition::File(start.clone()).to_string(),
-                    available: files.join(", "),
-                }),
+        MysqlPosition::File(position) => {
+            let files = read_binlog_ends(conn).await?;
+            let ahead = |end: &BinlogFile| Error::StartAhead {
+                start: start.to_string(),
+                end: end.to_string(),
+            };
+            if let Some(index) = files.iter().position(|end| end.file == position.file.file) {
+                let end = &files[index];
+                let rest = end.offset.checked_sub(position.file.offset).ok_or_else(|| ahead(end))?;
+                return Ok(measure_backlog.then(|| {
+                    files[index + 1..]
+                        .iter()
+                        .fold(rest, |bytes, end| bytes.saturating_add(end.offset))
+                }));
             }
+            if let Some(end) = files.last()
+                && position.file.partial_cmp(end).is_some_and(|order| order.is_gt())
+            {
+                return Err(ahead(end));
+            }
+            Err(Error::StartPurged {
+                start: start.to_string(),
+                available: files.into_iter().map(|end| end.file).collect::<Vec<_>>().join(", "),
+            })
         }
-        MysqlPosition::Gtid(start) => {
+        MysqlPosition::Gtid(set) => {
             const QUERY: &str = "SELECT @@GLOBAL.gtid_purged";
             let rows = query_rows(conn, QUERY).await?;
             let row = rows.first().ok_or_else(|| unexpected(QUERY, "no row".to_owned()))?;
             let purged: GtidSet = text(row, 0, QUERY)?.unwrap_or_default().parse()?;
-            match purged <= *start {
-                true => Ok(()),
-                false => Err(Error::StartPurged {
-                    start: MysqlPosition::Gtid(start.clone()).to_string(),
+            if purged <= *set {
+                Ok(None)
+            } else {
+                Err(Error::StartPurged {
+                    start: start.to_string(),
                     available: format!("every transaction after the purged {purged}"),
-                }),
+                })
             }
         }
     }

@@ -1,8 +1,9 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use cdcx_core::{
     BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, ReadTally,
-    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key,
+    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts, TableRef, check_chunk_key,
     check_chunk_partition, require_key_values, size_next_page,
 };
 use mysql_async::prelude::Queryable;
@@ -22,10 +23,18 @@ const SNAPSHOT_POSITION: u64 = 0;
 const SNAPSHOT_TIME: &str = "CAST(UNIX_TIMESTAMP(NOW(6)) * 1000000 AS SIGNED)";
 const NANOS_PER_MICRO: i64 = 1_000;
 
+/// How to split a MySQL table's snapshot.
+#[derive(Debug, Clone)]
+pub struct PlanOptions {
+    pub plan: SnapshotPlanOptions,
+    pub timeouts: SnapshotTimeouts,
+}
+
 /// How to read one chunk of a table's snapshot.
 #[derive(Debug, Clone)]
 pub struct SnapshotOptions {
     pub chunk: SnapshotChunk,
+    pub timeouts: SnapshotTimeouts,
     /// rows per batch
     pub batch_rows: usize,
     /// value bytes per batch, at most `MAX_BATCH_BYTES`
@@ -37,23 +46,63 @@ pub struct SnapshotOptions {
 /// A partitioned table is split along its partitions, each chunk reading one. The first chunk of the table, or of
 /// each partition, is open at its start and the last at its end, so rows with keys added after planning are still
 /// read.
-pub async fn plan_snapshot(connection: &str, options: &SnapshotPlanOptions) -> Result<Vec<SnapshotChunk>> {
-    let opts = parse_opts(connection)?;
-    let mut conn = connect(&opts).await?;
-    let planned = cdcx_core::plan_snapshot(&mut Planner { conn: &mut conn }, options).await;
+pub async fn plan_snapshot(connection: &str, options: &PlanOptions) -> Result<Vec<SnapshotChunk>> {
+    let mut conn = connect_snapshot(connection, options.timeouts).await?;
+    let planned = cdcx_core::plan_snapshot(&mut Planner { conn: &mut conn }, &options.plan).await;
     disconnect(conn).await;
     // the bounds stay out of the log, since key values can be personal data
     if let Ok(chunks) = &planned {
         tracing::info!(
             target: LOG_TARGET,
-            table = %options.table,
+            table = %options.plan.table,
             chunks = chunks.len(),
             partitions = cdcx_core::count_partitions(chunks),
-            chunk_rows = options.chunk_rows,
+            chunk_rows = options.plan.chunk_rows,
             "Planned a snapshot"
         );
     }
     planned
+}
+
+async fn connect_snapshot(connection: &str, timeouts: SnapshotTimeouts) -> Result<Conn> {
+    let lock = timeouts
+        .lock
+        .map(|d| check_timeout("lock", d, Duration::from_secs(31_536_000)))
+        .transpose()?
+        .map(|d| d.as_nanos().div_ceil(1_000_000_000));
+    let statement = timeouts
+        .statement
+        .map(|d| check_timeout("statement", d, Duration::from_millis(u64::from(u32::MAX))))
+        .transpose()?
+        .map(|d| d.as_nanos().div_ceil(1_000_000));
+    let opts = parse_opts(connection)?;
+    let mut conn = connect(&opts).await?;
+    let query = match (lock, statement) {
+        (Some(lock), Some(statement)) => {
+            format!("SET SESSION lock_wait_timeout = {lock}, SESSION max_execution_time = {statement}")
+        }
+        (Some(lock), None) => format!("SET SESSION lock_wait_timeout = {lock}"),
+        (None, Some(statement)) => format!("SET SESSION max_execution_time = {statement}"),
+        (None, None) => return Ok(conn),
+    };
+    if let Err(error) = query_drop(&mut conn, &query).await {
+        disconnect(conn).await;
+        return Err(error);
+    }
+    Ok(conn)
+}
+
+fn check_timeout(kind: &'static str, timeout: Duration, max: Duration) -> Result<Duration> {
+    if timeout.is_zero() || timeout > max {
+        return Err(CoreError::InvalidSnapshotTimeout {
+            kind,
+            timeout,
+            min: Duration::from_nanos(1),
+            max,
+        }
+        .into());
+    }
+    Ok(timeout)
 }
 
 struct Planner<'a> {
@@ -337,8 +386,7 @@ impl MysqlSnapshot {
         let chunk = &options.chunk;
         let start = require_key_values(&chunk.table, &chunk.key, chunk.start.as_deref())?;
         let end = require_key_values(&chunk.table, &chunk.key, chunk.end.as_deref())?;
-        let opts = parse_opts(connection)?;
-        let mut conn = connect(&opts).await?;
+        let mut conn = connect_snapshot(connection, options.timeouts).await?;
         let checked = async {
             // timestamps are read as UTC dates and times, as the binlog's are instants
             query_drop(&mut conn, "SET time_zone = '+00:00'").await?;

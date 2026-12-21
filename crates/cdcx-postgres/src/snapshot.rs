@@ -12,7 +12,7 @@ use super::session::{
 use super::table::{Relation, TableBuffer};
 use cdcx_core::{
     BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, ReadTally,
-    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key,
+    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts, TableRef, check_chunk_key,
     check_chunk_partition, require_key_values, size_next_page,
 };
 
@@ -33,6 +33,8 @@ pub struct PlanOptions {
     pub position: Lsn,
     /// how long to wait for the server to reach `position`, as a hot standby does by replaying its primary's WAL
     pub position_wait: Duration,
+    /// per-lock and per-statement limits for snapshot work after the position wait; `None` preserves the setting
+    pub timeouts: SnapshotTimeouts,
 }
 
 /// What to read in a snapshot chunk.
@@ -44,6 +46,8 @@ pub struct SnapshotOptions {
     pub position: Lsn,
     /// how long to wait for the server to reach `position`, as a hot standby does by replaying its primary's WAL
     pub position_wait: Duration,
+    /// per-lock and per-statement limits for snapshot work after the position wait; `None` preserves the setting
+    pub timeouts: SnapshotTimeouts,
     /// rows per batch
     pub batch_rows: usize,
     /// value bytes per batch, at most `MAX_BATCH_BYTES`
@@ -140,10 +144,9 @@ async fn read_chunk_leaf(
 ///
 /// The server is the one changes are read from, or a hot standby of it that has replayed up to `position`.
 pub async fn plan_snapshot(connection: &str, options: &PlanOptions) -> Result<Vec<SnapshotChunk>> {
-    let config = parse_config(connection)?;
-    let (client, task) = connect(&config).await?;
+    let (client, task) =
+        snapshot_session(connection, options.position, options.position_wait, options.timeouts).await?;
     let plan = async {
-        wait_for_position(&client, options.position, options.position_wait).await?;
         let table = read_keyed_table(&client, &options.plan.table).await?;
         let mut ranges = KeyRanges {
             client: &client,
@@ -158,6 +161,54 @@ pub async fn plan_snapshot(connection: &str, options: &PlanOptions) -> Result<Ve
         log_plan(&options.plan, chunks);
     }
     plan
+}
+
+/// Opens a dedicated snapshot session. The new limits do not apply to the replay-position check.
+async fn snapshot_session(
+    connection: &str,
+    position: Lsn,
+    position_wait: Duration,
+    timeouts: SnapshotTimeouts,
+) -> Result<(Client, JoinHandle<()>)> {
+    let lock = timeout_ms("lock", timeouts.lock)?;
+    let statement = timeout_ms("statement", timeouts.statement)?;
+    let config = parse_config(connection)?;
+    let (client, task) = connect(&config).await?;
+    let ready = async {
+        wait_for_position(&client, position, position_wait).await?;
+        for (setting, millis) in [("lock_timeout", lock), ("statement_timeout", statement)] {
+            if let Some(millis) = millis {
+                simple_query(&client, &format!("SET {setting} = {millis}")).await?;
+            }
+        }
+        Ok::<_, Error>(())
+    }
+    .await;
+    match ready {
+        Ok(()) => Ok((client, task)),
+        Err(error) => {
+            disconnect(client, task).await;
+            Err(error)
+        }
+    }
+}
+
+fn timeout_ms(kind: &'static str, timeout: Option<Duration>) -> Result<Option<i32>> {
+    let Some(timeout) = timeout else {
+        return Ok(None);
+    };
+    let min = Duration::from_nanos(1);
+    let max = Duration::from_millis(i32::MAX as u64);
+    if timeout < min || timeout > max {
+        return Err(CoreError::InvalidSnapshotTimeout {
+            kind,
+            timeout,
+            min,
+            max,
+        }
+        .into());
+    }
+    Ok(Some(timeout.as_nanos().div_ceil(1_000_000) as i32))
 }
 
 /// Logs a plan's size; its bounds stay out of the log, since key values can be personal data.
@@ -407,10 +458,9 @@ impl PostgresSnapshot {
         let chunk = &options.chunk;
         let start = require_key_values(&chunk.table, &chunk.key, chunk.start.as_deref())?;
         let end = require_key_values(&chunk.table, &chunk.key, chunk.end.as_deref())?;
-        let config = parse_config(connection)?;
-        let (client, task) = connect(&config).await?;
+        let (client, task) =
+            snapshot_session(connection, options.position, options.position_wait, options.timeouts).await?;
         let checked = async {
-            wait_for_position(&client, options.position, options.position_wait).await?;
             let table = read_keyed_table(&client, &options.chunk.table).await?;
             check_chunk_key(&options.chunk, &table.key)?;
             let leaf_oid = match &options.chunk.partition {

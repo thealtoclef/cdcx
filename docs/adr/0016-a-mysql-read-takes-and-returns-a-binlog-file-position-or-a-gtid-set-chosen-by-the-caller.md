@@ -11,13 +11,20 @@ turns them on only with high availability. cdcx assumes default source configura
 
 ## Decision
 
-`MysqlPosition` is `File(BinlogFile)` or `Gtid(GtidSet)`, written `file:binlog.000003:1234` or
-`gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5` (with tags, and every server's set). A read's start and stop are
-of the same kind, and it returns the same kind. `current_position` returns the server's end of the binlog as the
-kind asked for, from `SHOW BINARY LOG STATUS`, which writes both from one statement.
-The caller chooses the kind for a new read and keeps the kind of its saved position when resuming.
+`MysqlPosition` is `File(FilePosition)` or `Gtid(GtidSet)`. A file position holds MySQL's file and offset
+together with the server UUID, as `file:<server-uuid>:binlog.000003:1234`. A GTID position is
+`gtid:3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5` (with tags, and every server's set). A read's start and stop
+are of the same kind, and it returns the same kind. `current_position` reads the native positions from
+`SHOW BINARY LOG STATUS`, and, for a file position, associates the result with the UUID of the same connection.
+The caller chooses the kind for a new read and keeps the whole position when resuming.
 
-Positions order only partly: file positions by the file's sequence number then the offset, GTID sets by inclusion.
+A file checkpoint on a different server may name an existing file and offset with unrelated events. cdcx checks
+the saved UUID before reading and rejects a position that has no UUID, rather than attributing it to the server
+currently at the endpoint. A UUID identifies the server, not a generation of its binlog: it cannot detect a
+reset of that server's binlog. GTID sets remain portable across servers with the required history.
+
+Positions order only partly: file positions from the same UUID by the file's sequence number then the offset,
+GTID sets by inclusion.
 The core `Position` trait asks for `PartialOrd`: a start after its stop, or not comparable to it (two GTID sets
 neither of which holds the other), is an invalid range, and equal positions read nothing.
 
@@ -42,4 +49,7 @@ number above the 32-bit offset (a binlog file is at most 1 GiB), so rows order w
 - A caller on a server with GTIDs can resume after a failover to a replica that holds every transaction it read;
   one without reads by file position.
 - A file position is only valid on the server that wrote it; the caller chooses the kind once per source.
+  A legacy file position without a UUID and a file position taken before a binlog reset require a new snapshot.
+- When the caller declares that a binlog source is a replica, cdcx also requires `log_replica_updates=ON`.
+  It does not detect replicas automatically or change the server's settings.
 - A `server_id` is required on every read: it must be unique among the server's replicas and concurrent reads.

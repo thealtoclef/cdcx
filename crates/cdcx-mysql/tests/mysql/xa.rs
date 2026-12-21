@@ -1,4 +1,4 @@
-use cdcx_mysql::{BinlogFile, MysqlPosition, PositionKind};
+use cdcx_mysql::{MysqlPosition, PositionKind};
 
 use crate::fixture::{Fixture, all};
 
@@ -141,10 +141,10 @@ async fn fails_on_a_commit_whose_prepare_before_the_start_the_server_purged() {
         .await;
     f.execute("FLUSH BINARY LOGS").await;
     let start = f.position(PositionKind::File).await;
-    let MysqlPosition::File(BinlogFile { file, .. }) = &start else {
+    let MysqlPosition::File(file) = &start else {
         unreachable!()
     };
-    f.execute(&format!("PURGE BINARY LOGS TO '{file}'")).await;
+    f.execute(&format!("PURGE BINARY LOGS TO '{}'", file.file.file)).await;
     f.execute("XA COMMIT 'a'").await;
     let stop = f.position(PositionKind::File).await;
 
@@ -235,20 +235,18 @@ async fn fails_on_an_xa_prepare_event_without_its_xa_start() {
     f.execute("XA START 'one'; INSERT INTO items VALUES (1); XA END 'one'; XA COMMIT 'one' ONE PHASE")
         .await;
     let stop = f.position(PositionKind::File).await;
-    let MysqlPosition::File(BinlogFile { file, .. }) = &stop else {
+    let MysqlPosition::File(mut file) = stop.clone() else {
         unreachable!()
     };
     let (offset, _) = f
-        .binlog_events(file)
+        .binlog_events(&file.file.file)
         .await
         .into_iter()
         .find(|(_, info)| info.starts_with("XA END"))
         .unwrap();
     // a start inside the transaction, as no position cdcx returns is
-    let start = MysqlPosition::File(BinlogFile {
-        file: file.clone(),
-        offset,
-    });
+    file.file.offset = offset;
+    let start = MysqlPosition::File(file);
 
     let err = f.read_err(f.options(&["items"], start, stop)).await;
 
