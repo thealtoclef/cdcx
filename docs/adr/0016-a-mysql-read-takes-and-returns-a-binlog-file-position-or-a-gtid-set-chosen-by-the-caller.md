@@ -21,7 +21,11 @@ The caller chooses the kind for a new read and keeps the whole position when res
 A file checkpoint on a different server may name an existing file and offset with unrelated events. cdcx checks
 the saved UUID before reading and rejects a position that has no UUID, rather than attributing it to the server
 currently at the endpoint. A UUID identifies the server, not a generation of its binlog: it cannot detect a
-reset of that server's binlog. GTID sets remain portable across servers with the required history.
+reset of that server's binlog. A saved file position fails if its file is gone; if the server recreates the file
+and offset, cdcx can read unrelated events. GTID sets remain portable across servers with the required history,
+but a reset clears both the history and its sequence allocator; the server can assign the same GTIDs to new
+transactions. Neither checkpoint kind identifies a binlog generation, so recovery from a known reset remains
+an operator action.
 
 Positions order only partly: file positions from the same UUID by the file's sequence number then the offset,
 GTID sets by inclusion.
@@ -49,7 +53,8 @@ number above the 32-bit offset (a binlog file is at most 1 GiB), so rows order w
 - A caller on a server with GTIDs can resume after a failover to a replica that holds every transaction it read;
   one without reads by file position.
 - A file position is only valid on the server that wrote it; the caller chooses the kind once per source.
-  A legacy file position without a UUID and a file position taken before a binlog reset require a new snapshot.
+  A legacy file position without a UUID requires a new snapshot. After a known binlog reset, discard saved file
+  and GTID positions and take a new snapshot; a successful read does not prove that no reset happened.
 - When the caller declares that a binlog source is a replica, cdcx also requires `log_replica_updates=ON`.
   It does not detect replicas automatically or change the server's settings.
 - A `server_id` is required on every read: it must be unique among the server's replicas and concurrent reads.

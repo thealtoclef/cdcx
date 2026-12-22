@@ -142,7 +142,7 @@ async fn read_chunk_leaf(
 /// table, or of each leaf, is open at its start and the last at its end, so rows with keys added after planning
 /// are still read.
 ///
-/// The server is the one changes are read from, or a hot standby of it that has replayed up to `position`.
+/// The server is the primary without synchronous replication, or a hot standby that has replayed up to `position`.
 pub async fn plan_snapshot(connection: &str, options: &PlanOptions) -> Result<Vec<SnapshotChunk>> {
     let (client, task) =
         snapshot_session(connection, options.position, options.position_wait, options.timeouts).await?;

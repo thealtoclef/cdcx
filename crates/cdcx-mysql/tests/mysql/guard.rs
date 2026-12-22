@@ -1,6 +1,7 @@
 use cdcx_mysql::{
     BinlogHealthOptions, Error, MysqlPosition, PositionKind, PositionOptions, binlog_health, current_position,
 };
+use mysql_async::prelude::Queryable;
 
 use crate::fixture::Fixture;
 
@@ -257,6 +258,86 @@ async fn rejects_a_configured_replica_that_does_not_log_applied_changes() {
         f.query_column("SELECT IF(@@GLOBAL.log_replica_updates, 'ON', 'OFF')")
             .await,
         ["OFF"]
+    );
+}
+
+#[tokio::test]
+async fn fails_a_file_checkpoint_after_the_binlog_was_reset_on_the_same_server() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY)"]).await;
+    f.execute("FLUSH BINARY LOGS").await;
+    let start = f.position(PositionKind::File).await;
+    let MysqlPosition::File(saved) = &start else {
+        unreachable!()
+    };
+    f.execute("INSERT INTO items VALUES (1)").await;
+    let stop = f.position(PositionKind::File).await;
+    f.reset_binlog().await;
+    let opts = mysql_async::Opts::from_url(&f.connection).unwrap();
+    let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+    let files: Vec<String> = conn
+        .query_map("SHOW BINARY LOGS", |row: mysql_async::Row| row.get(0).unwrap())
+        .await
+        .unwrap();
+    conn.disconnect().await.unwrap();
+    assert!(
+        !files.contains(&saved.file.file),
+        "the saved file still exists: {files:?}"
+    );
+
+    let error = f.read_err(f.options(&["items"], start, stop)).await;
+
+    assert!(error.contains("past the available binlog data"), "{error}");
+}
+
+#[tokio::test]
+async fn rejects_a_reset_gtid_checkpoint_until_its_gtid_is_reissued_to_a_different_transaction() {
+    let f = Fixture::with_flags(GTID_ON, &["CREATE TABLE items (id int PRIMARY KEY)"]).await;
+    // both inserts are the first transaction after a reset
+    f.reset_binlog().await;
+    f.execute("INSERT INTO items VALUES (1)").await;
+    let saved = f.position(PositionKind::Gtid).await;
+    f.reset_binlog().await;
+    let probe = BinlogHealthOptions {
+        position: saved.clone(),
+        replica: false,
+    };
+    let err = binlog_health(&f.connection, &probe).await.unwrap_err();
+    assert!(matches!(err, Error::StartNotExecuted { .. }), "{err}");
+
+    f.execute("INSERT INTO items VALUES (2)").await;
+    assert_eq!(f.position(PositionKind::Gtid).await, saved);
+    f.execute("INSERT INTO items VALUES (3)").await;
+    let stop = f.position(PositionKind::Gtid).await;
+
+    // the saved GTID now names the transaction inserting id=2, so resuming from it skips that row
+    let (batches, position) = f.read_all(f.options(&["items"], saved, stop.clone())).await;
+    assert_eq!(crate::fixture::all(&batches, &["id"]), ["id=3"]);
+    assert_eq!(position, stop);
+}
+
+#[tokio::test]
+async fn reads_the_events_of_a_file_the_server_recreated_after_a_reset() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY)"]).await;
+    // the server numbers its files from the first one again after a reset, so the checkpoint sits in the
+    // file the next reset recreates
+    f.reset_binlog().await;
+    let start = f.position(PositionKind::File).await;
+    f.execute("INSERT INTO items VALUES (1)").await;
+    let stop = f.position(PositionKind::File).await;
+    f.reset_binlog().await;
+    // the recreated file grows past the checkpoint's end, so the saved coordinates name another event
+    let values = (2..200).map(|id| format!("({id})")).collect::<Vec<_>>().join(",");
+    f.execute(&format!("INSERT INTO items VALUES {values}")).await;
+
+    let (batches, _) = f.read_all(f.options(&["items"], start, stop)).await;
+
+    // the read yields the recreated file's events, not the ones the checkpoint named: the server's uuid
+    // cannot tell a reset from a rotation, so a caller that reset the binlog has to snapshot again
+    let ids = crate::fixture::all(&batches, &["id"]);
+    assert!(!ids.is_empty(), "the read yields the recreated file's rows");
+    assert!(
+        ids.iter().all(|id| id != "id=1"),
+        "the row written before the reset is not in the recreated file: {ids:?}"
     );
 }
 

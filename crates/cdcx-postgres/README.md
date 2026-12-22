@@ -30,10 +30,26 @@ nothing. Each takes `position`, the position the table's changes are read from, 
 checks the server against it before reading: a standby waits up to `position_wait` until it has replayed up to
 it, and a primary that has not flushed it fails at once. The standby needs no setting. It must be a physical
 standby of the slot's server: a logical subscriber or another cluster has positions of its own, which cdcx cannot
-tell from the primary's.
+tell from the primary's. If the primary has `synchronous_standby_names` set, plan and read snapshots on a
+physical hot standby. The primary can flush a commit before making it visible to snapshots, so cdcx rejects
+both snapshot operations on that primary. Take the start position on the primary as usual; the standby must
+replay through it before serving the snapshot. The primary check reads the current setting, not transaction
+visibility. For a handoff that must cover every flushed commit, or across a change to synchronous replication
+settings, use a replay-gated standby even if the primary currently reports synchronous replication disabled.
 
 Changes are still read from the primary: decoding on a standby needs `hot_standby_feedback`, which lets the
 standby's queries hold back vacuum on the primary.
+
+## Positions
+
+`current_position` returns the primary's flushed WAL position for a bounded change read. This is a WAL
+boundary, not a guarantee that a primary snapshot can see every earlier commit.
+
+A batch's position is where a read resumes without losing a later batch's rows. A batch that ends inside a
+transaction carries a position from before that transaction, because pgoutput sends the rows before the commit,
+so a read resumed from it can deliver rows again. Apply changes in source order and make replay idempotent,
+for example by merging on row identity and source position. A final batch can carry the end position once
+the reader has delivered all rows through it.
 
 ## Snapshot timeouts and slot health
 
@@ -66,9 +82,7 @@ listed only when data is lost even so.
 
 These are limits of logical decoding itself; every tool that reads it, Debezium, supabase/etl, RisingWave and
 Materialize included, has them. Detecting them would need an event trigger or a table on the source, which cdcx
-does not install (it assumes default source configuration), or a row count on every read, which is a full scan. The
-synchronous commit is a limit of snapshots read as short transactions apart from the slot, which hold nothing on
-the source.
+does not install (it assumes default source configuration), or a row count on every read, which is a full scan.
 
 | Source event | What the stream shows | What the caller does |
 |---|---|---|
@@ -76,7 +90,6 @@ the source.
 | `ALTER TABLE ... DETACH PARTITION` | Nothing: the rows leave without a delete | Take a new snapshot after detaching |
 | `TRUNCATE` of one partition, under `publish_via_partition_root = true` | Nothing: pgoutput skips a partition's truncate when it publishes through the root | Take a new snapshot after truncating a partition; truncating the root arrives as a `truncate` row |
 | A snapshot chunk loaded after changes that followed it, such as a hard delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the row identity ordered by `_cdc_position` |
-| A commit that waits for a synchronous standby (`synchronous_standby_names`) while the start position is read, with the snapshot read on the primary | Nothing: the commit is before the position, so the change read skips it, and still running to the primary's snapshots | Read snapshots from a hot standby, which makes a commit visible as it replays it |
 
 A test reads a partitioned table across an attach, a detach and a single-partition truncate, and checks that none
 of them yields a row.

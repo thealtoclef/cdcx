@@ -17,6 +17,11 @@ told apart.
 
 ## Positions and replica reads
 
+A batch's position is where a read resumes without losing a later batch's rows. A batch that ends inside a
+transaction carries a position from before that transaction, because the binlog writes the rows before the
+transaction's commit, so a read resumed from it can deliver rows again. Apply changes in source order and make
+replay idempotent, for example by merging on row identity and tracking the source position.
+
 A file position includes the UUID of the server that wrote it: `file:<server-uuid>:<binlog-file>:<offset>`.
 Store the whole string as returned by `current_position` or the change reader. cdcx refuses to read it on
 a different server. A bare legacy `file:<binlog-file>:<offset>` has no verified server identity; take a new
@@ -73,7 +78,7 @@ lost even so, or when the caller has to act.
 | Source event | What the binlog shows | What the caller does |
 |---|---|---|
 | A change made with `SET sql_log_bin = 0` | Nothing | Take a new snapshot of the table |
-| A binlog reset on the same server reuses a saved file name and offset | The UUID is unchanged and the same coordinates can point to different events | Take a new snapshot after resetting the binlog |
+| A binlog reset on the same server | A checkpoint can fail while its file or GTIDs are absent. If the server reuses the coordinates or GTIDs, the read can instead accept a position that refers to unrelated events | Discard both file and GTID checkpoints and take a new snapshot after a known reset |
 | A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the row identity ordered by `_cdc_position` |
 
 ### Detected or flagged, but data is lost or altered

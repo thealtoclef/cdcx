@@ -50,6 +50,11 @@ for table, batch, position in changes:
     ...  # load the batch, then store `position`
 ```
 
+A read is at least once. A batch's position is where a read resumes without losing a later batch's rows, and a
+batch that ends inside a transaction carries a position from before that transaction, so a read resumed from it
+can deliver those rows again. Apply changes in source order and make replay idempotent, for example by merging
+on the marked row identity and tracking the source position.
+
 Each engine's crate README (`crates/cdcx-<engine>/README.md`) lists its requirements, setup and known limits.
 
 ## Logging

@@ -152,11 +152,11 @@ where
 /// Whether the server is a hot standby, and how far its WAL goes: what a standby has replayed, which its snapshots
 /// see, or what a primary has flushed.
 const SERVER_POSITION_QUERY: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END)::text";
+     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END)::text, \
+     (current_setting('synchronous_standby_names') <> '')::text";
 
-/// Waits up to `wait` for a hot standby to replay up to `position`, so a new snapshot on it holds every change
-/// committed before it. A primary has flushed every position it gave, so one it has not is another server's and
-/// fails at once.
+/// Waits up to `wait` for a hot standby to replay up to `position`. On a primary, checks the flush position
+/// without waiting and rejects synchronous replication; only replay establishes snapshot visibility.
 pub(crate) async fn wait_for_position(client: &Client, position: Lsn, wait: Duration) -> Result<()> {
     poll_until(
         wait,
@@ -182,17 +182,21 @@ pub(crate) async fn wait_for_position(client: &Client, position: Lsn, wait: Dura
 /// Done once the server is at or past `position`; waiting on a standby's replay position short of it.
 async fn read_replayed(client: &Client, position: Lsn) -> Result<Polled<(), Lsn>> {
     let rows = simple_query(client, SERVER_POSITION_QUERY).await?;
-    let [standby, reached] = rows
+    let [standby, reached, synchronous] = rows
         .into_iter()
         .next()
-        .and_then(|row| <[Option<String>; 2]>::try_from(row).ok())
+        .and_then(|row| <[Option<String>; 3]>::try_from(row).ok())
         .ok_or_else(|| {
             Error::Core(CoreError::UnexpectedResult {
                 query: SERVER_POSITION_QUERY.to_owned(),
-                message: "not one row of two values".to_owned(),
+                message: "not one row of three values".to_owned(),
             })
         })?;
     let standby = standby.as_deref() == Some("true");
+    // a WAL flush can precede primary visibility while the committing session waits for synchronous replication
+    if !standby && synchronous.as_deref() == Some("true") {
+        return Err(Error::SnapshotRequiresStandby);
+    }
     let Some(reached) = reached else {
         return Err(Error::ReplayPositionUnknown {
             position: position.to_string(),

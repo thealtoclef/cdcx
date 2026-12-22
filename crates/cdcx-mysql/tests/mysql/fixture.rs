@@ -88,6 +88,11 @@ impl Fixture {
         conn.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
     }
 
+    /// Deletes all binlog files and clears the server's executed GTID set.
+    pub async fn reset_binlog(&self) {
+        self.execute("RESET BINARY LOGS AND GTIDS").await;
+    }
+
     pub async fn position(&self, kind: PositionKind) -> MysqlPosition {
         current_position(&self.connection, PositionOptions { kind, replica: false })
             .await

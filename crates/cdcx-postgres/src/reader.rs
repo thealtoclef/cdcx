@@ -63,9 +63,7 @@ pub struct ReadOptions {
     pub slot_wait: Duration,
 }
 
-/// The WAL position the server has flushed: a read that stops there reads every change committed before the call.
-/// Every commit record before it has finished its flush, so a commit before it that a primary's snapshot does not
-/// see yet is only leaving the list of running transactions, or waiting for a synchronous standby.
+/// The primary's flushed WAL position for a bounded change read.
 pub async fn current_position(connection: &str) -> Result<Lsn> {
     let config = parse_config(connection)?;
     let (client, task) = connect(&config).await?;

@@ -9,8 +9,8 @@ primary's next catalog vacuum.
 
 A snapshot merges with changes read from its start position. A chunk that reads a state from before that position
 lacks the changes in between, and the change read, which starts at the position, lacks them too: they are lost
-without an error. A primary's state is past a position read from it before planning; a standby's lags by however
-far it has yet to replay the primary's WAL.
+without an error. A WAL position read on the primary can be ahead of visibility there, especially when a commit
+waits for synchronous replication. A standby's state lags by however far it has yet to replay the primary's WAL.
 
 ## Considered Options
 
@@ -33,16 +33,21 @@ before reading anything, in one statement that asks `pg_is_in_recovery()`, the s
   position, how far the standby got and how long it waited. A position read from the primary moments before
   planning is ahead of any standby by its replication lag, so failing at once would fail most first calls and
   leave every caller to write the same retry; a bounded wait keeps the call bounded and stateless.
-- A primary must have flushed the position (`pg_current_wal_flush_lsn()`), and fails at once if not: it has
-  flushed every position it gives, `current_position` included, so one it has not is another cluster's, and
-  waiting would only let its own WAL pass that position and read the wrong state as the right one.
+- A primary must have flushed the position (`pg_current_wal_flush_lsn()`), and fails at once if not. It also
+  refuses snapshot planning and reads when `synchronous_standby_names` is set: a commit can wait for synchronous
+  replication after its WAL is flushed and before its rows are visible. A caller takes the position on the
+  primary and passes it to a physical standby for the snapshot.
 
 Positions of different clusters cannot be told apart by their value, so the server must be the slot's own or a
 physical standby of it; another cluster's position that this one has passed goes undetected.
 
-`current_position` is the position the primary has flushed, not the one it has inserted up to: a commit is
-under the default `synchronous_commit` a commit is visible only once it is flushed and has left the list of running
-transactions, so a commit record before the position has at least finished its flush.
+`current_position` remains the primary's flushed WAL position. Using a synchronous standby's reported progress
+instead would change the bound for ordinary change reads, can move backward when the set of standbys changes,
+and requires monitoring privileges on PostgreSQL. A standby snapshot checks replay without reading replication
+statistics or acquiring a shared snapshot. The primary check detects configured
+synchronous replication, not commit visibility. A reload can be visible to the snapshot connection before
+the checkpointer releases waiting writers, and a local commit can briefly remain invisible after its WAL is
+flushed. A caller that needs a strict handoff, including across reconfiguration, uses a replay-gated standby.
 
 Every session runs in read committed, whatever the server, the database or the role defaults to: a hot standby
 runs no serializable transaction, and the page's check of the table definition after its rows needs a snapshot
@@ -51,12 +56,12 @@ newer than the page's first statement.
 ## Consequences
 
 - A caller moves snapshot reads off the primary by passing a standby's connection string; the primary sees only
-  the slot's decoding and the change reads. The standby needs no setting, and the primary none either.
-- On a primary a commit stays running to every snapshot from its flush until it ends, which takes as long as it
-  waits for its synchronous standbys under `synchronous_standby_names`. A primary snapshot misses a commit that
-  waits there while its position is read, and the change read from that position does too. No SQL function an
-  unprivileged role can call tells such a commit from a running one, so the gap is not detected. A hot standby has
-  no such gap: a caller whose primary commits synchronously reads its snapshots there.
+  the slot's decoding and the change reads. Neither server needs additional configuration for cdcx.
+- If synchronous replication is configured and no usable physical standby is available, cdcx does not offer a
+  snapshot on that primary. This also rejects primaries whose individual writer sessions opt out of synchronous
+  commits: the reader cannot assume that every writer opts out now and throughout the snapshot.
+- A commit that was open when the position was read is delivered by the change read from that position, because
+  its commit record is above it: the server decodes the transaction and sends its rows when it commits.
 - A page holds a share lock on the standby, so replaying a lock the primary took (DDL, `TRUNCATE`, or a vacuum
   truncating empty pages at a table's end) waits up to `max_standby_streaming_delay` (30 s by default) and then
   cancels the page; the chunk fails and the caller reads it again. The standby's replay stalls for that time.

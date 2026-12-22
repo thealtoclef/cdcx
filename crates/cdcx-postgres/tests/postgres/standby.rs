@@ -195,18 +195,28 @@ async fn reads_on_a_standby_a_commit_its_primary_still_waits_on_a_synchronous_st
         // fails once the test ends and its container goes
         let _ = client.batch_execute("INSERT INTO sync VALUES (2)").await;
     });
-    while f
-        .client
-        .query("SELECT 1 FROM pg_stat_activity WHERE wait_event = 'SyncRep'", &[])
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f
+            .client
+            .query("SELECT 1 FROM pg_stat_activity WHERE wait_event = 'SyncRep'", &[])
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A commit should wait for the absent synchronous standby");
+    let position = tokio::time::timeout(Duration::from_secs(10), f.position())
         .await
-        .unwrap()
-        .is_empty()
-    {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let position = f.position().await;
+        .expect("Reading the flushed position must not wait for the absent standby");
+    assert!(matches!(
+        plan(&f.connection, "sync", position, Duration::ZERO).await,
+        Err(cdcx_postgres::Error::SnapshotRequiresStandby)
+    ));
 
-    // a standby makes a commit visible as it replays it
+    // a standby makes a commit visible as it replays it, even if the primary is still waiting
     let chunks = plan(&standby.connection, "sync", position, Duration::from_secs(30))
         .await
         .unwrap();

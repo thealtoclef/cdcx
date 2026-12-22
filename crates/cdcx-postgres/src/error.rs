@@ -117,6 +117,12 @@ pub enum Error {
     PositionAhead { position: String, flushed: String },
 
     #[error(
+        "The primary has synchronous_standby_names set and a flushed commit may not be visible to its snapshots; \
+         plan and read snapshots on a physical hot standby that has replayed the start position"
+    )]
+    SnapshotRequiresStandby,
+
+    #[error(
         "Server is a hot standby that reports no WAL replay position, so a snapshot cannot tell whether it holds \
          every change before position {position}; read the snapshot from the primary or a streaming standby"
     )]
