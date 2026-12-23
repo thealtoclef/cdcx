@@ -29,7 +29,6 @@ use tokio_rustls::client::TlsStream;
 
 /// Cloud SQL's server-side proxy port for direct language connectors.
 const SERVER_PROXY_PORT: u16 = 3307;
-const SQL_ADMIN_SCOPE: &str = "https://www.googleapis.com/auth/sqlservice.admin";
 const SQL_LOGIN_SCOPE: &str = "https://www.googleapis.com/auth/sqlservice.login";
 const LOG_TARGET: &str = "cdcx.cloud_sql";
 
@@ -136,8 +135,9 @@ impl fmt::Debug for CloudSqlConnector {
 impl CloudSqlConnector {
     /// Builds a connector using Application Default Credentials for the Cloud SQL Admin API.
     pub async fn new(config: CloudSqlConfig) -> Result<Self, Error> {
+        // user ADC tokens keep the scopes granted at login; requesting a scope they were not granted fails
+        // with invalid_scope, while the default gcloud ADC already carries cloud-platform for the Admin API
         let admin_credentials = CredentialsBuilder::default()
-            .with_scopes([SQL_ADMIN_SCOPE])
             .build()
             .map_err(|error| Error::Credentials(error.to_string()))?;
         let admin = SqlConnectService::builder()
