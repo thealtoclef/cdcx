@@ -2,6 +2,7 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
+mod cloud_sql;
 mod glue;
 mod mysql;
 mod postgres;
@@ -44,6 +45,13 @@ impl AsyncRuntime {
             .as_ref()
             .ok_or_else(|| CdcxError::new_err("The async runtime has shut down"))?;
         py.detach(|| runtime.block_on(future)).map_err(to_py_err)
+    }
+
+    /// Stops the runtime and its worker thread.
+    pub(crate) fn shutdown(&mut self, py: Python<'_>) {
+        if let Some(runtime) = self.0.take() {
+            py.detach(|| drop(runtime));
+        }
     }
 }
 
@@ -91,6 +99,7 @@ fn _cdcx(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(spanner::spanner_read, module)?)?;
     module.add_function(wrap_pyfunction!(spanner::spanner_plan_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(spanner::spanner_snapshot, module)?)?;
+    module.add_class::<cloud_sql::CloudSqlBridge>()?;
     module.add_class::<mysql::MysqlChanges>()?;
     module.add_class::<mysql::MysqlSnapshotRows>()?;
     module.add_class::<postgres::PostgresChanges>()?;

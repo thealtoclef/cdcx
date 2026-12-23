@@ -1,5 +1,6 @@
 from collections.abc import Iterator
-from typing import Literal
+from types import TracebackType
+from typing import Literal, Self
 
 import pyarrow as pa
 
@@ -8,6 +9,27 @@ from cdcx._types import BinlogHealth, SlotHealth, SnapshotChunk, SpannerConnecti
 __version__: str
 
 class CdcxError(RuntimeError): ...
+
+class CloudSqlBridge:
+    """A native Cloud SQL connector and loopback bridge for one context."""
+
+    def __init__(
+        self,
+        *,
+        instance: str,
+        ip_type: Literal["public", "private"],
+        iam_database_authentication: bool = False,
+    ) -> None: ...
+    @property
+    def port(self) -> int: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None: ...
 
 class MysqlChanges(Iterator[tuple[tuple[str, str], pa.RecordBatch, str]]):
     @property

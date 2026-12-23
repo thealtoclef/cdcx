@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+cdcx-cloud-sql.workspace = true
 cdcx-core.workspace = true
 cdcx-mysql.workspace = true
 cdcx-postgres.workspace = true

@@ -57,6 +57,38 @@ on the marked row identity and tracking the source position.
 
 Each engine's crate README (`crates/cdcx-<engine>/README.md`) lists its requirements, setup and known limits.
 
+## Cloud SQL
+
+The native Rust connector supports Cloud SQL for MySQL and PostgreSQL without a separate proxy process. For Python,
+use `cdcx.cloud_sql.CloudSqlBridge` to start an in-process loopback bridge through the same native connector:
+
+```python
+from cdcx import mysql
+from cdcx.cloud_sql import CloudSqlBridge
+
+with CloudSqlBridge(
+    instance="project:region:instance",
+    ip_type="private",
+    iam_database_authentication=True,
+) as bridge:
+    connection = f"mysql://user@127.0.0.1:{bridge.port}/db?prefer_socket=false"
+    position = mysql.current_position(connection=connection, kind="gtid")
+```
+
+Use the bridge port in the MySQL URL or PostgreSQL DSN just as you would use a local proxy endpoint. The bridge
+owns the native Cloud SQL TLS, IP selection and IAM database authentication settings; both databases still need
+their normal replication grants and instance settings. Keep the bridge alive for the reads that use it and call
+`close()` (or exit its `with` block) when done. `close()` stops the listener; active connections through it fail.
+
+The native connector verifies the Cloud SQL server certificate against the instance CA and requires a subject
+alternative name matching the selected server name (the instance's DNS name if present, otherwise its IP address).
+It does not yet support Common Name-only server certificates; use Google's official Cloud SQL Auth Proxy or an
+instance certificate with a matching SAN for such instances.
+
+`CloudSqlBridge` listens on `127.0.0.1` without client authentication. Any local process can use the bridge and
+its Google credentials, including automatic IAM database authentication when enabled. Run it only in a trusted
+host or container namespace.
+
 ## Logging
 
 Events are emitted through `tracing` under the target `cdcx.<engine>`. In Python they are forwarded to the

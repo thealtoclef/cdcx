@@ -4,6 +4,7 @@
 //! every source shares is in `cdcx-core`, re-exported here; each source is a crate of its own, re-exported as a
 //! module.
 
+pub use cdcx_cloud_sql as cloud_sql;
 pub use cdcx_core::*;
 pub use cdcx_mysql as mysql;
 pub use cdcx_postgres as postgres;
