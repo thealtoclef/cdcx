@@ -16,6 +16,11 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

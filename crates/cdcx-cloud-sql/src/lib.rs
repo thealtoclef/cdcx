@@ -4,7 +4,10 @@
 //! against the instance CA, and returns the established TLS stream to a database driver. It does not replace the
 //! database protocol or manage a local proxy listener.
 
+mod verify;
+
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -19,13 +22,15 @@ use google_cloud_sql_v1::client::SqlConnectService;
 use google_cloud_sql_v1::model::SqlIpAddressType;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{CertificateError, ClientConfig, OtherError};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+
+pub use crate::verify::{CloudSqlServerVerifier, ServerVerificationError};
 
 /// Cloud SQL's server-side proxy port for direct language connectors.
 const SERVER_PROXY_PORT: u16 = 3307;
@@ -60,6 +65,19 @@ impl FromStr for ConnectionName {
             project: project.to_owned(),
             region: region.to_owned(),
             instance: instance.to_owned(),
+        })
+    }
+}
+
+impl ConnectionName {
+    /// Fails unless `region`, as the Admin API reports it for this instance, is the connection name's region.
+    pub fn check_region(&self, region: &str) -> Result<(), Error> {
+        if region == self.region {
+            return Ok(());
+        }
+        Err(Error::RegionMismatch {
+            instance: self.clone(),
+            region: region.to_owned(),
         })
     }
 }
@@ -103,8 +121,8 @@ pub struct CloudSqlConfig {
 pub type CloudSqlStream = TlsStream<TcpStream>;
 
 /// A native Cloud SQL connector. One connector can serve many connections and reuses its certificate until
-/// shortly before expiry. The server certificate must have a subject alternative name matching the selected
-/// instance DNS name or IP address; Common Name-only certificates are not supported.
+/// shortly before expiry. The server certificate is verified by `CloudSqlServerVerifier` against the instance's
+/// CA and identity, never against the IP address dialled.
 pub struct CloudSqlConnector {
     instance: ConnectionName,
     ip_type: IpType,
@@ -116,7 +134,7 @@ pub struct CloudSqlConnector {
 #[derive(Clone)]
 struct CachedConnectionInfo {
     ip: String,
-    server_name: String,
+    server_name: ServerName<'static>,
     tls: Arc<ClientConfig>,
     valid_until: u64,
 }
@@ -173,12 +191,10 @@ impl CloudSqlConnector {
         let tcp = TcpStream::connect((info.ip.as_str(), SERVER_PROXY_PORT))
             .await
             .map_err(Error::Io)?;
-        let server_name =
-            ServerName::try_from(info.server_name.clone()).map_err(|_| Error::InvalidServerName(info.server_name))?;
         TlsConnector::from(info.tls)
-            .connect(server_name, tcp)
+            .connect(info.server_name, tcp)
             .await
-            .map_err(Error::Io)
+            .map_err(Error::from)
     }
 
     async fn connection_info(&self) -> Result<CachedConnectionInfo, Error> {
@@ -197,6 +213,7 @@ impl CloudSqlConnector {
             .send()
             .await
             .map_err(|error| Error::Admin(error.to_string()))?;
+        self.instance.check_region(&settings.region)?;
 
         let expected = match self.ip_type {
             IpType::Public => SqlIpAddressType::Primary,
@@ -212,18 +229,11 @@ impl CloudSqlConnector {
                 ip_type: self.ip_type,
             })?;
 
-        let server_name = if settings.dns_name.trim().is_empty() {
-            ip.clone()
-        } else {
-            settings.dns_name.trim_end_matches('.').to_owned()
-        };
-        if server_name.is_empty() {
-            return Err(Error::MissingServerName);
-        }
-        let server_ca = settings
-            .server_ca_cert
-            .and_then(|cert| (!cert.cert.is_empty()).then_some(cert.cert))
-            .ok_or(Error::MissingServerCaCertificate)?;
+        let verifier = CloudSqlServerVerifier::from_connect_settings(&self.instance, &settings)?;
+        // the name is sent as SNI only; an IP address sends none, as Google's connectors do without a DNS name
+        let server_name = verifier.server_name().map_or_else(|| ip.clone(), str::to_owned);
+        let server_name =
+            ServerName::try_from(server_name.clone()).map_err(|_| Error::InvalidServerName(server_name))?;
 
         let key_pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|error| Error::Crypto(error.to_string()))?;
         let public_der = key_pair
@@ -251,25 +261,14 @@ impl CloudSqlConnector {
         let client_cert = CertificateDer::from_pem_slice(cert.cert.as_bytes())
             .map_err(|error| Error::Certificate(error.to_string()))?
             .into_owned();
-        let server_ca_certs = CertificateDer::pem_slice_iter(server_ca.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Error::Certificate(error.to_string()))?;
-        if server_ca_certs.is_empty() {
-            return Err(Error::Certificate("server CA has no PEM certificate".to_owned()));
-        }
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private_der.as_ref().to_vec()));
 
-        let mut roots = RootCertStore::empty();
-        for certificate in server_ca_certs {
-            roots
-                .add(certificate)
-                .map_err(|error| Error::Certificate(error.to_string()))?;
-        }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+        // the server-side proxy speaks TLS 1.3, the minimum Google's connectors accept
+        let tls = ClientConfig::builder_with_provider(verifier.crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| Error::Tls(error.to_string()))?
-            .with_root_certificates(roots)
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
             .with_client_auth_cert(vec![client_cert], private_key)
             .map_err(|error| Error::Tls(error.to_string()))?;
 
@@ -308,11 +307,7 @@ impl CloudSqlBridge {
                         if let Err(error) = result
                             && !error.is_cancelled()
                         {
-                            tracing::debug!(
-                                target: LOG_TARGET,
-                                %error,
-                                "Cloud SQL bridge connection ended with an error"
-                            );
+                            tracing::error!(target: LOG_TARGET, %error, "Cloud SQL bridge connection task failed");
                         }
                     }
                     accepted = listener.accept() => {
@@ -320,10 +315,27 @@ impl CloudSqlBridge {
                             Ok((local, _peer)) => {
                                 let connector = Arc::clone(&connector);
                                 connections.spawn(async move {
-                                    let mut remote = connector.connect().await?;
+                                    // the driver sees only a closed socket, so the bridge is the one place that
+                                    // can tell the caller why the tunnel failed
+                                    let mut remote = match connector.connect().await {
+                                        Ok(remote) => remote,
+                                        Err(error) => {
+                                            tracing::error!(
+                                                target: LOG_TARGET,
+                                                %error,
+                                                "Cloud SQL bridge could not open a connection"
+                                            );
+                                            return;
+                                        }
+                                    };
                                     let mut local = local;
-                                    tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
-                                    Ok::<(), Error>(())
+                                    if let Err(error) = tokio::io::copy_bidirectional(&mut local, &mut remote).await {
+                                        tracing::debug!(
+                                            target: LOG_TARGET,
+                                            %error,
+                                            "Cloud SQL bridge connection ended with an error"
+                                        );
+                                    }
                                 });
                             }
                             Err(error) => {
@@ -378,6 +390,27 @@ fn cert_expiry_window(expiration_seconds: Option<i64>, now: u64) -> u64 {
     expiration.saturating_sub(240).min(now.saturating_add(1800))
 }
 
+/// A TLS handshake that `CloudSqlServerVerifier` rejected becomes its typed rejection; any other I/O error stays as
+/// it came.
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        let rejection = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .and_then(|tls| match tls {
+                rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(other))) => {
+                    other.downcast_ref::<ServerVerificationError>()
+                }
+                _ => None,
+            })
+            .cloned();
+        match rejection {
+            Some(rejection) => Self::ServerVerification(rejection),
+            None => Self::Io(error),
+        }
+    }
+}
+
 fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -408,8 +441,8 @@ pub enum Error {
     Admin(String),
     #[error("Cloud SQL instance {instance} has no {ip_type:?} IP address")]
     MissingIp { instance: ConnectionName, ip_type: IpType },
-    #[error("Cloud SQL instance metadata has no server certificate name")]
-    MissingServerName,
+    #[error("Cloud SQL instance {instance} is in region {region:?}, not the region its connection name gives")]
+    RegionMismatch { instance: ConnectionName, region: String },
     #[error("Cloud SQL instance metadata has no server CA certificate")]
     MissingServerCaCertificate,
     #[error("Cloud SQL certificate request returned no ephemeral certificate")]
@@ -418,10 +451,12 @@ pub enum Error {
     Certificate(String),
     #[error("Invalid Cloud SQL server name: {0}")]
     InvalidServerName(String),
+    #[error(transparent)]
+    ServerVerification(#[from] ServerVerificationError),
     #[error("Cloud SQL TLS failed: {0}")]
     Tls(String),
     #[error("Cloud SQL key generation failed: {0}")]
     Crypto(String),
     #[error("Cloud SQL connection failed: {0}")]
-    Io(#[from] std::io::Error),
+    Io(io::Error),
 }

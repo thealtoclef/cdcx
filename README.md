@@ -80,10 +80,12 @@ owns the native Cloud SQL TLS, IP selection and IAM database authentication sett
 their normal replication grants and instance settings. Keep the bridge alive for the reads that use it and call
 `close()` (or exit its `with` block) when done. `close()` stops the listener; active connections through it fail.
 
-The native connector verifies the Cloud SQL server certificate against the instance CA and requires a subject
-alternative name matching the selected server name (the instance's DNS name if present, otherwise its IP address).
-It does not yet support Common Name-only server certificates; use Google's official Cloud SQL Auth Proxy or an
-instance certificate with a matching SAN for such instances.
+The native connector verifies the Cloud SQL server certificate as Google's official connectors do: it must chain
+to the instance's server CA, and then identify the instance, never the IP address dialled. Any CA mode accepts a
+subject alternative name matching one of the instance's DNS names from its connect settings. An instance on the
+legacy per-instance CA (`GOOGLE_MANAGED_INTERNAL_CA`) also accepts the Subject CN `project:instance`. An instance
+on a shared CAS CA must list a DNS name that the certificate matches. The connector sends the instance's first DNS
+name as SNI and requires TLS 1.3.
 
 `CloudSqlBridge` listens on `127.0.0.1` without client authentication. Any local process can use the bridge and
 its Google credentials, including automatic IAM database authentication when enabled. Run it only in a trusted

@@ -55,6 +55,10 @@ google-cloud-wkt = "1"
 google-cloud-sql-v1 = { version = "2.14", default-features = false, features = ["default-rustls-provider"] }
 aws-lc-rs = "1.19"
 base64 = "0.22"
+# reads a Cloud SQL server certificate's subject CN and SANs; the version mysql_async already uses
+x509-parser = "0.18"
+# generates test CAs and server certificates for the Cloud SQL verifier tests, on aws-lc-rs as for the others
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 pyo3 = "0.30.1"
 pyo3-arrow = "0.21.0"
 # forwards `log` records, which tracing emits when no subscriber is installed, to Python's logging

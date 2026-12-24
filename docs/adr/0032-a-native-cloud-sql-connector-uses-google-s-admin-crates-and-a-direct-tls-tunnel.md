@@ -17,7 +17,7 @@ Admin API and credentials, but no database data-plane connector.
 
 Add `cdcx-cloud-sql` using `google-cloud-auth` for ADC credentials and `google-cloud-sql-v1` for
 `getConnectSettings` and `generateEphemeralCert`. The connector selects the requested `PRIMARY` or `PRIVATE`
-address, verifies the instance CA and server name with rustls, and returns a mutually authenticated TLS stream to
+address, verifies the server certificate against the instance CA and identity, and returns a mutually authenticated TLS stream to
 Cloud SQL's server-side proxy on port 3307. It reuses connection material until shortly before certificate expiry,
 with a shorter cap when IAM database login tokens are enabled.
 
@@ -29,8 +29,8 @@ owning the connector and Tokio runtime for the bridge's lifetime.
 
 ## Consequences
 
-- The first implementation supports public and private IP selection. Private Service Connect DNS metadata, custom
-  CA modes and legacy Common Name fallback need parity work before they can be treated as supported.
+- The connector supports public and private IP selection. Private Service Connect addresses are not selectable
+  yet.
 - The MySQL driver still owns its protocol TLS and reconnect logic behind the bridge. Direct stream injection
   requires a driver constructor that installs a connector-owned TLS stream and disables MySQL's own TLS upgrade;
   that remains a separate driver change.
