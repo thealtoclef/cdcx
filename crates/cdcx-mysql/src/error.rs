@@ -26,6 +26,9 @@ pub enum Error {
         why: String,
     },
 
+    #[error("MySQL server version {version} is not supported: cdcx needs {minimum} or later")]
+    UnsupportedServer { version: String, minimum: String },
+
     #[error(
         "Start position {start} and stop position {stop} are of different kinds; a read takes two file positions or two GTID sets"
     )]

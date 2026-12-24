@@ -26,7 +26,8 @@ pub struct Fixture {
     _container: ContainerAsync<Mysql>,
 }
 
-/// The MySQL image tag the tests run on: the newest release by default, any other through `CDCX_TEST_MYSQL`.
+/// The MySQL image tag the tests run on: the newest release by default, any other through `CDCX_TEST_MYSQL`
+/// (`8.0`, `8.4`, `9.7`).
 pub fn mysql_tag() -> String {
     std::env::var("CDCX_TEST_MYSQL").unwrap_or_else(|_| "9.7".to_owned())
 }
@@ -88,9 +89,20 @@ impl Fixture {
         conn.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
     }
 
+    /// The server's version, as its handshake gives it.
+    pub async fn server_version(&self) -> (u16, u16, u16) {
+        self.pool.get_conn().await.unwrap().server_version()
+    }
+
     /// Deletes all binlog files and clears the server's executed GTID set.
     pub async fn reset_binlog(&self) {
-        self.execute("RESET BINARY LOGS AND GTIDS").await;
+        // 8.2 renamed RESET MASTER, and 8.4 removed the old name
+        let sql = if self.server_version().await < (8, 4, 0) {
+            "RESET MASTER"
+        } else {
+            "RESET BINARY LOGS AND GTIDS"
+        };
+        self.execute(sql).await;
     }
 
     pub async fn position(&self, kind: PositionKind) -> MysqlPosition {

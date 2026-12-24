@@ -139,17 +139,46 @@ pub(crate) async fn read_position(conn: &mut Conn, kind: PositionKind) -> Result
 /// The server's end of the binlog as a file position and as a GTID set, which MySQL writes from one statement, so
 /// both name the same point.
 pub(crate) async fn read_status(conn: &mut Conn) -> Result<(BinlogFile, GtidSet)> {
-    const QUERY: &str = "SHOW BINARY LOG STATUS";
-    let rows = query_rows(conn, QUERY).await?;
+    let query = binlog_status_query(conn.server_version());
+    let rows = query_rows(conn, query).await?;
     let row = rows
         .first()
-        .ok_or_else(|| unexpected(QUERY, "no row: the binlog is off (`log_bin`)".to_owned()))?;
-    let file = required(row, 0, QUERY)?;
-    let offset = required(row, 1, QUERY)?
+        .ok_or_else(|| unexpected(query, "no row: the binlog is off (`log_bin`)".to_owned()))?;
+    let file = required(row, 0, query)?;
+    let offset = required(row, 1, query)?
         .parse()
-        .map_err(|_| unexpected(QUERY, "the position is not a number".to_owned()))?;
-    let set: GtidSet = text(row, 4, QUERY)?.unwrap_or_default().parse()?;
+        .map_err(|_| unexpected(query, "the position is not a number".to_owned()))?;
+    let set: GtidSet = text(row, 4, query)?.unwrap_or_default().parse()?;
     Ok((BinlogFile { file, offset }, set))
+}
+
+/// The oldest server cdcx reads: the first 8.0 release with every statement and setting name it uses, such as
+/// `log_replica_updates`.
+const MINIMUM_VERSION: (u16, u16, u16) = (8, 0, 26);
+
+/// The statement that reports the end of the binlog: MySQL 8.2 renamed `SHOW MASTER STATUS` to
+/// `SHOW BINARY LOG STATUS`, and 8.4 removed the old name. Both return the same columns in the same order.
+fn binlog_status_query(version: (u16, u16, u16)) -> &'static str {
+    if version < (8, 2, 0) {
+        "SHOW MASTER STATUS"
+    } else {
+        "SHOW BINARY LOG STATUS"
+    }
+}
+
+fn format_version((major, minor, patch): (u16, u16, u16)) -> String {
+    format!("{major}.{minor}.{patch}")
+}
+
+fn check_version(version: (u16, u16, u16)) -> Result<()> {
+    if version >= MINIMUM_VERSION {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedServer {
+            version: format_version(version),
+            minimum: format_version(MINIMUM_VERSION),
+        })
+    }
 }
 
 pub(crate) async fn read_server_uuid(conn: &mut Conn) -> Result<String> {
@@ -203,6 +232,7 @@ pub(crate) async fn check_replica(conn: &mut Conn, replica: bool) -> Result<()> 
 /// The server settings a read depends on. A server set otherwise is an error naming the setting, never a read
 /// that loses or misreads changes.
 pub(crate) async fn check_server(conn: &mut Conn, kind: PositionKind, replica: bool) -> Result<()> {
+    check_version(conn.server_version())?;
     const QUERY: &str = "SELECT @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image, \
                          @@GLOBAL.binlog_row_value_options, @@GLOBAL.gtid_mode";
     let rows = query_rows(conn, QUERY).await?;
@@ -576,5 +606,27 @@ mod tests {
     #[test]
     fn connects_without_tls_unless_asked() {
         assert!(parse_opts("mysql://u@db/app").unwrap().ssl_opts().is_none());
+    }
+
+    #[test]
+    fn reads_the_binlog_status_with_the_statement_the_server_version_has() {
+        assert_eq!(binlog_status_query((8, 0, 26)), "SHOW MASTER STATUS");
+        assert_eq!(binlog_status_query((8, 0, 46)), "SHOW MASTER STATUS");
+        assert_eq!(binlog_status_query((8, 4, 0)), "SHOW BINARY LOG STATUS");
+        assert_eq!(binlog_status_query((9, 7, 0)), "SHOW BINARY LOG STATUS");
+    }
+
+    #[test]
+    fn accepts_servers_from_the_minimum_version() {
+        for version in [(8, 0, 26), (8, 0, 46), (8, 4, 0), (9, 7, 0)] {
+            assert!(check_version(version).is_ok(), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_server_older_than_the_minimum_version_naming_both() {
+        let err = check_version((8, 0, 18)).unwrap_err().to_string();
+
+        assert!(err.contains("8.0.18") && err.contains("8.0.26"), "{err}");
     }
 }

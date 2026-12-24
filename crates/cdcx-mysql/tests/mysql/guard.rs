@@ -28,6 +28,10 @@ async fn reads_between_two_gtid_sets_and_ends_at_the_stop() {
 #[tokio::test]
 async fn reads_tagged_gtid_transactions_up_to_the_stop_and_resumes_after_them() {
     let f = Fixture::with_flags(GTID_ON, &["CREATE TABLE items (id int PRIMARY KEY)"]).await;
+    // GTID tags arrived in 8.3, so an older server never writes one
+    if f.server_version().await < (8, 3, 0) {
+        return;
+    }
     let start = f.position(PositionKind::Gtid).await;
     f.execute("SET gtid_next = 'AUTOMATIC:batch'; INSERT INTO items VALUES (1); INSERT INTO items VALUES (2)")
         .await;

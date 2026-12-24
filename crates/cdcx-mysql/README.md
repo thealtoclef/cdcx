@@ -1,8 +1,9 @@
 # cdcx-mysql
 
 The MySQL source of cdcx: bounded reads of the binlog, by file position or GTID set, and row identity range
-snapshots, as Arrow record batches. It supports the MySQL long-term support releases 8.4 and 9.7, the versions its
-tests run on; Innovation releases (26.7, 26.10, ...), older servers and MariaDB are not supported.
+snapshots, as Arrow record batches. It supports MySQL 8.0 from 8.0.26, which managed services still run, and the
+long-term support releases 8.4 and 9.7; its tests run on the newest patch release of each. Innovation releases (26.7,
+26.10, ...), servers older than 8.0.26 and MariaDB are not supported.
 
 A read needs MySQL's defaults: the binlog on, `binlog_format=ROW`, `binlog_row_image=FULL`, an empty
 `binlog_row_value_options`, and `gtid_mode=ON` for a read by GTID set. The user needs `REPLICATION SLAVE`,

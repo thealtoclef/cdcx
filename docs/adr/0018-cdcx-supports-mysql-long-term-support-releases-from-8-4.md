@@ -1,5 +1,8 @@
 # cdcx supports MySQL long-term support releases from 8.4
 
+> Superseded by `0034-cdcx-supports-mysql-8-0-from-8-0-26-and-the-long-term-support-releases.md`: cdcx
+> supports MySQL 8.0 from 8.0.26 as well, because managed services still run it.
+
 MySQL 8.0 reached its end of life on 2026-04-30. MySQL ships two kinds of release: long-term support (LTS) releases,
 8.4 and 9.7, each supported for years with fixes only, and Innovation releases (26.7, 26.10, ...), each supported
 only until the next one, a few months later, and carrying features not yet in an LTS release.
