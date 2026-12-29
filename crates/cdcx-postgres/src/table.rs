@@ -8,8 +8,8 @@ use postgres_replication::protocol::{RelationBody, TupleData};
 
 use super::Lsn;
 use super::copy::split_copy_row;
-use super::types::{PgScalar, PgType, TypeCatalog};
-use cdcx_core::{ChangeBatch, ChangeColumnsBuilder, Operation, TableRef};
+use super::types::{Altered, PgScalar, PgType, TypeCatalog};
+use cdcx_core::{AlteredValues, ChangeBatch, ChangeColumnsBuilder, Operation, TableRef};
 
 use crate::{Error, Result};
 use cdcx_core::Error as CoreError;
@@ -33,6 +33,14 @@ struct RelationColumn {
 }
 
 impl Relation {
+    /// Whether an old key lacks a value of the row identity, which no NOT NULL identity column holds: a partition
+    /// whose replica identity is not its table's key logs its own key's columns under the root.
+    pub(crate) fn lacks_key(&self, key: &[TupleData]) -> bool {
+        self.key
+            .iter()
+            .any(|&index| matches!(key.get(index), Some(TupleData::Null)))
+    }
+
     pub(crate) fn table_of(body: &RelationBody) -> Result<TableRef> {
         let protocol = |message: String| Error::MalformedRelation { message };
         let schema = body
@@ -229,8 +237,7 @@ impl TableBuffer {
         }
         // a truncate's row carries no data
         let truncate = change.operation == Operation::Truncate;
-        // a row identity column is NOT NULL, so a NULL one is another key, as a partition whose replica identity
-        // differs from its root's logs under the root
+        // a row identity column is NOT NULL; the reader passes over an old key without one before it gets here
         if !truncate
             && let Some(&index) = self
                 .relation
@@ -325,18 +332,24 @@ impl TableBuffer {
         Ok(())
     }
 
-    pub(crate) fn finish<P>(mut self, position: P) -> Result<ChangeBatch<P>> {
+    /// The batch of the buffered rows; values read as null because no Arrow value holds them are counted in
+    /// `altered`.
+    pub(crate) fn finish<P>(mut self, position: P, altered: &mut AlteredValues) -> Result<ChangeBatch<P>> {
         let table = self.relation.table.clone();
         let mut fields = Vec::with_capacity(self.values.len());
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.values.len());
         for (column, builder) in self.relation.columns.iter().zip(&mut self.values) {
-            let array = column.column_type.convert_text(&builder.finish()).map_err(|source| {
-                Error::Core(CoreError::Convert {
-                    table: table.to_string(),
-                    column: column.name.clone(),
-                    source,
-                })
-            })?;
+            let mut count = |why: Altered| altered.count(&table, &column.name, why.reason());
+            let array = column
+                .column_type
+                .convert_text(&builder.finish(), &mut count)
+                .map_err(|source| {
+                    Error::Core(CoreError::Convert {
+                        table: table.to_string(),
+                        column: column.name.clone(),
+                        source,
+                    })
+                })?;
             // every column is nullable: a change may not carry a value, such as a delete that carries only the key
             let field = column.column_type.column_type().field(&column.name).map_err(|source| {
                 Error::Core(CoreError::Arrow {

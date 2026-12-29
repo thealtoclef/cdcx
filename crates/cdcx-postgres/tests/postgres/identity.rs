@@ -287,28 +287,44 @@ async fn fails_naming_the_key_column_renamed_after_changes_of_a_full_identity_ta
 }
 
 #[tokio::test]
-async fn fails_on_an_old_key_without_the_row_identity_from_a_partition_with_another_replica_identity() {
+async fn passes_over_old_keys_without_the_row_identity_from_a_partition_with_another_replica_identity() {
     let f = Fixture::new(
         "split_identity",
         &[
             "CREATE TABLE split_identity (id int, region text, code int NOT NULL, PRIMARY KEY (id, region)) \
              PARTITION BY LIST (region)",
             "CREATE TABLE split_identity_eu PARTITION OF split_identity FOR VALUES IN ('eu')",
+            "CREATE TABLE split_identity_us PARTITION OF split_identity FOR VALUES IN ('us')",
             "CREATE UNIQUE INDEX split_identity_eu_code ON split_identity_eu (code)",
             "ALTER TABLE split_identity_eu REPLICA IDENTITY USING INDEX split_identity_eu_code",
             "CREATE PUBLICATION pub_split_identity FOR TABLE split_identity WITH (publish_via_partition_root = true)",
             "SELECT pg_create_logical_replication_slot('slot_split_identity', 'pgoutput')",
-            "INSERT INTO split_identity VALUES (1, 'eu', 7)",
+            "INSERT INTO split_identity VALUES (1, 'eu', 7), (2, 'eu', 8), (3, 'us', 9)",
         ],
     )
     .await;
     let start = f.position().await;
     f.execute("DELETE FROM split_identity WHERE id = 1").await;
+    f.execute("UPDATE split_identity SET code = 80 WHERE id = 2").await;
+    f.execute("DELETE FROM split_identity WHERE id = 3").await;
+    f.execute("INSERT INTO split_identity VALUES (4, 'eu', 10)").await;
     let stop = f.position().await;
 
-    let err = f.read_err(f.options(&["split_identity"], start, stop)).await;
+    let (batches, _) = f.read_all(f.options(&["split_identity"], start, stop)).await;
 
-    assert!(err.contains("split_identity") && err.contains("column id"), "{err}");
+    // the eu delete and the old key of the eu update carry only `code`; the rest is read
+    let read: Vec<String> = batches
+        .iter()
+        .flat_map(|b| rows(b.batch(), &["_cdc_op", "id", "region", "code"]))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "_cdc_op=update id=2 region=eu code=80",
+            "_cdc_op=delete id=3 region=us code=NULL",
+            "_cdc_op=insert id=4 region=eu code=10",
+        ]
+    );
 }
 
 #[tokio::test]

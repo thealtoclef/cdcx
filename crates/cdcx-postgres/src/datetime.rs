@@ -29,6 +29,18 @@ pub(crate) fn parse_timestamp(text: &str) -> Option<i64> {
     seconds.checked_add(parse_time(time)?)
 }
 
+/// Whether a timestamp Postgres writes is a valid one past the microseconds an i64 counts from 1970 (Postgres goes
+/// on to year 294276, Arrow stops in year 294247), rather than text that is no timestamp.
+pub(crate) fn is_past_micros_range(text: &str) -> bool {
+    let (text, before_christ) = strip_era(text);
+    let Some((date, time)) = text.split_once(' ') else {
+        return false;
+    };
+    parse_timestamp(text).is_none()
+        && parse_days(date, before_christ).is_some()
+        && split_offset(time).is_some_and(|(time, _)| parse_time(time).is_some())
+}
+
 /// Microseconds since midnight of a time such as `12:34:56.123456`; Postgres allows `24:00:00`.
 pub(crate) fn parse_time(text: &str) -> Option<i64> {
     let (clock, fraction) = match text.split_once('.') {

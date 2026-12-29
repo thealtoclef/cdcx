@@ -11,11 +11,12 @@ use super::session::{
 };
 use super::table::{Relation, TableBuffer};
 use cdcx_core::{
-    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, ReadTally,
-    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts, TableRef, check_chunk_key,
-    check_chunk_partition, require_key_values, size_next_page,
+    AlteredValues, BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page,
+    ReadTally, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts, TableRef,
+    check_chunk_key, check_chunk_partition, require_key_values, size_next_page,
 };
 
+use crate::types::warn_altered;
 use crate::{Error, LOG_TARGET, Lsn, Result};
 
 /// `_cdc_position` of a snapshot row: before every change, so a change row for the same key sorts after it.
@@ -444,6 +445,8 @@ pub struct PostgresSnapshot {
     failure: Failure,
     /// what the chunk yielded, for the summary logged when it ends
     tally: ReadTally,
+    /// values read as null because no Arrow value holds them, for one warning per column and reason when it ends
+    altered: AlteredValues,
 }
 
 impl PostgresSnapshot {
@@ -504,6 +507,7 @@ impl PostgresSnapshot {
             buffer: String::new(),
             failure: Failure::default(),
             tally: ReadTally::start(),
+            altered: AlteredValues::default(),
         })
     }
 
@@ -524,7 +528,7 @@ impl PostgresSnapshot {
                 if exhausted {
                     self.close().await;
                 }
-                let batch = buffer.finish(())?;
+                let batch = buffer.finish((), &mut self.altered)?;
                 self.tally.count(&batch);
                 tracing::debug!(
                     target: LOG_TARGET,
@@ -546,6 +550,7 @@ impl PostgresSnapshot {
     }
 
     fn log_end(&self) {
+        warn_altered(&self.altered);
         tracing::info!(
             target: LOG_TARGET,
             table = %self.chunk.table,

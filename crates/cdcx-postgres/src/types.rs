@@ -71,14 +71,15 @@ use arrow_array::types::IntervalMonthDayNano;
 use arrow_array::{
     Array, ArrayRef, Date32Array, ListArray, StringArray, Time64MicrosecondArray, TimestampMicrosecondArray,
 };
-use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
 use arrow_schema::ArrowError;
-use cdcx_core::ColumnType;
 use cdcx_core::types::{TIMESTAMP_ZONE, cast_text, decode_hex, decode_uuids};
+use cdcx_core::{AlteredValues, ColumnType};
 
 use super::Lsn;
-use super::array::split_array;
-use super::datetime::{parse_date, parse_time, parse_timestamp};
+use super::array::{ArrayError, split_array};
+use super::datetime::{is_past_micros_range, parse_date, parse_time, parse_timestamp};
+use crate::LOG_TARGET;
 
 /// `money` text with `lc_monetary=C` always has two fractional digits
 const MONEY_SCALE: u32 = 2;
@@ -188,14 +189,18 @@ impl PgScalar {
 
     /// Converts values in Postgres text output format (with `DateStyle=ISO`, `TimeZone=UTC`,
     /// `IntervalStyle=iso_8601` and `bytea_output=hex`) to this type's Arrow array. A value that does not convert
-    /// exactly is an error.
-    pub(crate) fn convert_text(&self, values: &StringArray) -> Result<ArrayRef, ArrowError> {
+    /// exactly is an error, except one no Arrow value of the type holds, which is null and given to `altered`.
+    pub(crate) fn convert_text(
+        &self,
+        values: &StringArray,
+        altered: &mut dyn FnMut(Altered),
+    ) -> Result<ArrayRef, ArrowError> {
         let data_type = || self.column_type().data_type();
         match self {
             Self::Json | Self::Text | Self::Opaque(_) => Ok(Arc::new(values.clone())),
             Self::Bytea => decode_bytea(values),
             Self::Uuid => decode_uuids(values),
-            Self::Interval => decode_intervals(values),
+            Self::Interval => decode_intervals(values, altered),
             Self::PgLsn => decode_lsns(values),
             Self::Money => decode_money(values),
             Self::Date => {
@@ -212,17 +217,61 @@ impl PgScalar {
             }
             Self::Timestamp => {
                 let values = clamp_infinity(values, LATEST_TIMESTAMP, EARLIEST_TIMESTAMP);
-                let micros = decode_each(&values, "timestamp", parse_timestamp)?;
+                let micros = decode_timestamps(&values, "timestamp", LATEST_TIMESTAMP, altered)?;
                 Ok(Arc::new(TimestampMicrosecondArray::from(micros)))
             }
             Self::TimestampTz => {
                 let values = clamp_infinity(values, LATEST_TIMESTAMPTZ, EARLIEST_TIMESTAMPTZ);
-                let micros = decode_each(&values, "timestamptz", parse_timestamp)?;
+                let micros = decode_timestamps(&values, "timestamptz", LATEST_TIMESTAMPTZ, altered)?;
                 Ok(Arc::new(
                     TimestampMicrosecondArray::from(micros).with_timezone(TIMESTAMP_ZONE),
                 ))
             }
             _ => cast_text(values, &data_type()?),
+        }
+    }
+}
+
+/// Warns once per table, column and reason of the values a read or a snapshot chunk read as null, naming no value.
+pub(crate) fn warn_altered(altered: &AlteredValues) {
+    for column in altered.iter() {
+        tracing::warn!(
+            target: LOG_TARGET,
+            table = %column.table,
+            column = %column.column,
+            count = column.count,
+            "{}",
+            column.reason
+        );
+    }
+}
+
+/// Why a value was read other than as written: the source's data is not cdcx's to fix, so a value no Arrow value of its column's
+/// type holds never fails a read; it is counted for a warning instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Altered {
+    /// an interval whose time part passes `MonthDayNano`'s nanoseconds
+    OverlongInterval,
+    /// a multidimensional array in a column read as a list of its element type
+    MultidimensionalArray,
+    /// a timestamp past Arrow's microseconds (after year 294247), read as `infinity` is
+    FarTimestamp,
+}
+
+impl Altered {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::OverlongInterval => {
+                "Intervals whose time part passes the nanoseconds an Arrow interval holds (about 2.5 million hours) \
+                 were read as null"
+            }
+            Self::FarTimestamp => {
+                "Timestamps after year 294247, past the microseconds an Arrow timestamp holds, were read as \
+                 9999-12-31 23:59:59.999999, as infinity is"
+            }
+            Self::MultidimensionalArray => {
+                "Multidimensional arrays, which a list of the element type does not hold, were read as null"
+            }
         }
     }
 }
@@ -261,10 +310,16 @@ impl PgType {
         }
     }
 
-    pub(crate) fn convert_text(&self, values: &StringArray) -> Result<ArrayRef, ArrowError> {
+    /// Converts values in Postgres text output format to this type's Arrow array; a value no Arrow value of the
+    /// type holds is null and given to `altered`.
+    pub(crate) fn convert_text(
+        &self,
+        values: &StringArray,
+        altered: &mut dyn FnMut(Altered),
+    ) -> Result<ArrayRef, ArrowError> {
         match self {
-            Self::Scalar(scalar) => scalar.convert_text(values),
-            Self::Array { element, delimiter } => convert_arrays(element, *delimiter, values),
+            Self::Scalar(scalar) => scalar.convert_text(values, altered),
+            Self::Array { element, delimiter } => convert_arrays(element, *delimiter, values, altered),
         }
     }
 }
@@ -351,26 +406,42 @@ impl TypeCatalog {
 }
 
 /// Splits every array into its elements, converts all elements at once with the element type, then rebuilds
-/// the lists from their offsets.
-fn convert_arrays(element: &PgType, delimiter: u8, values: &StringArray) -> Result<ArrayRef, ArrowError> {
+/// the lists from their offsets. A multidimensional array, which a list of the element type does not hold, is null.
+fn convert_arrays(
+    element: &PgType,
+    delimiter: u8,
+    values: &StringArray,
+    altered: &mut dyn FnMut(Altered),
+) -> Result<ArrayRef, ArrowError> {
     let mut elements = StringBuilder::new();
     let mut offsets = Vec::with_capacity(values.len() + 1);
     offsets.push(0i32);
+    let mut valid = BooleanBufferBuilder::new(values.len());
     let mut count = 0usize;
     for value in values.iter() {
+        let mut is_valid = value.is_some();
         if let Some(text) = value {
-            split_array(text, delimiter, |item| {
+            let split = split_array(text, delimiter, |item| {
                 elements.append_option(item);
                 count += 1;
-            })
-            .map_err(ArrowError::CastError)?;
+            });
+            match split {
+                Ok(()) => {}
+                Err(ArrayError::Multidimensional) => {
+                    altered(Altered::MultidimensionalArray);
+                    is_valid = false;
+                }
+                Err(ArrayError::Malformed(message)) => return Err(ArrowError::CastError(message)),
+            }
         }
+        valid.append(is_valid);
         let offset = i32::try_from(count)
             .map_err(|_| ArrowError::CastError(format!("{count} array elements overflow a list batch")))?;
         offsets.push(offset);
     }
-    let items = element.convert_text(&elements.finish())?;
-    let nulls: Option<NullBuffer> = values.nulls().cloned();
+    let items = element.convert_text(&elements.finish(), altered)?;
+    let nulls = NullBuffer::new(valid.finish());
+    let nulls = (nulls.null_count() > 0).then_some(nulls);
     let list = ListArray::try_new(
         Arc::new(element.column_type().field("item")?),
         OffsetBuffer::new(offsets.into()),
@@ -429,7 +500,7 @@ fn decode_lsns(values: &StringArray) -> Result<ArrayRef, ArrowError> {
     Ok(Arc::new(builder.finish()))
 }
 
-fn decode_intervals(values: &StringArray) -> Result<ArrayRef, ArrowError> {
+fn decode_intervals(values: &StringArray, altered: &mut dyn FnMut(Altered)) -> Result<ArrayRef, ArrowError> {
     let mut builder = IntervalMonthDayNanoBuilder::with_capacity(values.len());
     for value in values.iter() {
         match value {
@@ -442,12 +513,17 @@ fn decode_intervals(values: &StringArray) -> Result<ArrayRef, ArrowError> {
                 let interval = pg_interval::Interval::from_iso(text).map_err(|e| {
                     ArrowError::CastError(format!("Interval {text} is not in ISO 8601 output format: {e:?}"))
                 })?;
-                // Postgres keeps months, days and microseconds apart, as Arrow's interval does
-                let nanoseconds = interval
-                    .microseconds
-                    .checked_mul(NANOS_PER_MICRO)
-                    .ok_or_else(|| ArrowError::CastError(format!("Interval {text} overflows nanoseconds")))?;
-                builder.append_value(IntervalMonthDayNano::new(interval.months, interval.days, nanoseconds));
+                // Postgres keeps months, days and microseconds apart, as Arrow's interval does; a time part past
+                // about 2.5 million hours passes its nanoseconds
+                match interval.microseconds.checked_mul(NANOS_PER_MICRO) {
+                    Some(nanoseconds) => {
+                        builder.append_value(IntervalMonthDayNano::new(interval.months, interval.days, nanoseconds));
+                    }
+                    None => {
+                        altered(Altered::OverlongInterval);
+                        builder.append_null();
+                    }
+                }
             }
         }
     }
@@ -472,6 +548,36 @@ fn decode_each<T>(
                     })
                 })
                 .transpose()
+        })
+        .collect()
+}
+
+/// Parses timestamps; one past Arrow's microseconds, which only the last years Postgres holds are and which means
+/// what `infinity` does, is read as `latest`, as `infinity` is, and given to `altered`.
+fn decode_timestamps(
+    values: &StringArray,
+    type_name: &str,
+    latest: &str,
+    altered: &mut dyn FnMut(Altered),
+) -> Result<Vec<Option<i64>>, ArrowError> {
+    let latest = parse_timestamp(latest)
+        .ok_or_else(|| ArrowError::CastError(format!("Latest {type_name} {latest} does not parse")))?;
+    values
+        .iter()
+        .map(|value| {
+            let Some(text) = value else {
+                return Ok(None);
+            };
+            if let Some(micros) = parse_timestamp(text) {
+                return Ok(Some(micros));
+            }
+            if is_past_micros_range(text) {
+                altered(Altered::FarTimestamp);
+                return Ok(Some(latest));
+            }
+            Err(ArrowError::CastError(format!(
+                "Value {text} is not a {type_name} in Postgres ISO output format"
+            )))
         })
         .collect()
 }
@@ -532,7 +638,9 @@ mod tests {
     }
 
     fn convert_with(column_type: PgScalar, values: Vec<Option<&str>>) -> arrow_array::ArrayRef {
-        column_type.convert_text(&StringArray::from(values)).unwrap()
+        column_type
+            .convert_text(&StringArray::from(values), &mut |_| {})
+            .unwrap()
     }
 
     fn builtin(oid: u32, modifier: i32) -> PgScalar {
@@ -545,7 +653,7 @@ mod tests {
 
     fn convert_err_with(column_type: &PgScalar, value: &str) -> String {
         column_type
-            .convert_text(&StringArray::from(vec![Some(value)]))
+            .convert_text(&StringArray::from(vec![Some(value)]), &mut |_| {})
             .unwrap_err()
             .to_string()
     }
@@ -832,8 +940,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_interval_whose_time_overflows_nanoseconds() {
-        assert!(convert_err(1186, "PT2600000H").contains("PT2600000H"));
+    fn reads_an_interval_whose_time_overflows_nanoseconds_as_null() {
+        let mut altered = Vec::new();
+        let array = builtin(1186, -1)
+            .convert_text(&StringArray::from(vec![Some("PT2600000H"), Some("PT1H")]), &mut |why| {
+                altered.push(why)
+            })
+            .unwrap();
+
+        assert!(array.is_null(0));
+        assert!(array.is_valid(1));
+        assert_eq!(altered, [Altered::OverlongInterval]);
+    }
+
+    #[test]
+    fn reads_timestamps_past_arrow_s_range_as_infinity_is() {
+        for (oid, latest) in [(1114, LATEST_TIMESTAMP), (1184, LATEST_TIMESTAMPTZ)] {
+            let mut altered = Vec::new();
+            let array = builtin(oid, -1)
+                .convert_text(
+                    &StringArray::from(vec![Some("294270-01-01 00:00:00+00"), Some("infinity")]),
+                    &mut |why| altered.push(why),
+                )
+                .unwrap();
+            let array = array.as_primitive::<TimestampMicrosecondType>();
+
+            assert_eq!(array.value(0), parse_timestamp(latest).unwrap());
+            assert_eq!(array.value(0), array.value(1));
+            assert_eq!(altered, [Altered::FarTimestamp]);
+        }
+        assert!(convert_err(1114, "294270-01-01 xx").contains("294270"));
     }
 
     #[test]
@@ -856,7 +992,7 @@ mod tests {
             DataType::List(Arc::new(Field::new("item", DataType::Int32, true)))
         );
         let values = StringArray::from(vec![Some("{1,NULL,3}"), None, Some("{}"), Some("[0:1]={7,8}")]);
-        let array = column_type.convert_text(&values).unwrap();
+        let array = column_type.convert_text(&values, &mut |_| {}).unwrap();
         let array = array.as_list::<i32>();
         assert_eq!(
             array.value(0).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(),
@@ -870,10 +1006,26 @@ mod tests {
     #[test]
     fn converts_array_elements_with_the_element_type() {
         let err = int4_array()
-            .convert_text(&StringArray::from(vec![Some("{1,x}")]))
+            .convert_text(&StringArray::from(vec![Some("{1,x}")]), &mut |_| {})
             .unwrap_err()
             .to_string();
         assert!(err.contains('x'), "{err}");
+    }
+
+    #[test]
+    fn reads_a_multidimensional_array_as_null_and_keeps_the_others() {
+        let mut altered = Vec::new();
+        let values = StringArray::from(vec![Some("{1,2}"), Some("{{1,2},{3,4}}"), None, Some("{5}")]);
+
+        let array = int4_array()
+            .convert_text(&values, &mut |why| altered.push(why))
+            .unwrap();
+
+        let array = array.as_list::<i32>();
+        assert_eq!(array.value(0).as_primitive::<Int32Type>().values(), &[1, 2]);
+        assert!(array.is_null(1) && array.is_null(2));
+        assert_eq!(array.value(3).as_primitive::<Int32Type>().values(), &[5]);
+        assert_eq!(altered, [Altered::MultidimensionalArray]);
     }
 
     fn address() -> PgType {
@@ -885,7 +1037,7 @@ mod tests {
         let field = address().column_type().field("c").unwrap();
         assert_eq!(field.data_type(), &DataType::Utf8);
         let values = StringArray::from(vec![Some(r#"("Main St, 1",12345,"{1,2}")"#), None]);
-        let array = address().convert_text(&values).unwrap();
+        let array = address().convert_text(&values, &mut |_| {}).unwrap();
         assert_eq!(array.as_string::<i32>().value(0), r#"("Main St, 1",12345,"{1,2}")"#);
         assert!(array.is_null(1));
     }

@@ -67,15 +67,20 @@ async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
     let f = Fixture::new(
         "broken",
         &[
-            "CREATE TABLE broken (id int PRIMARY KEY, grid int[])",
+            "CREATE TABLE broken (id int PRIMARY KEY)",
             "CREATE TABLE intact (id int PRIMARY KEY)",
         ],
     )
     .await;
     f.publish(&["broken", "intact"]).await;
     let start = f.position().await;
-    f.execute("BEGIN; INSERT INTO broken VALUES (1, '{{1}}'); INSERT INTO intact VALUES (1); COMMIT")
+    f.execute("BEGIN; INSERT INTO broken VALUES (1); INSERT INTO intact VALUES (1); COMMIT")
         .await;
+    // the dropped table's rows cannot be told from the new one's
+    f.execute("DROP TABLE broken; CREATE TABLE broken (id int PRIMARY KEY)")
+        .await;
+    f.execute("ALTER PUBLICATION pub_broken ADD TABLE broken").await;
+    f.execute("INSERT INTO broken VALUES (2)").await;
     let stop = f.position().await;
     let mut reader = PostgresReader::start(&f.connection, f.options(&["broken", "intact"], start, stop))
         .await

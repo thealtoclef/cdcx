@@ -1,15 +1,21 @@
 //! Postgres array literal parsing, ported from supabase/etl
 //! (`etl/src/postgres/codec/text.rs` at commit 91e207e0, Apache-2.0, Copyright Supabase).
 //! Changed for cdcx: elements go to a callback as text, for conversion in bulk, the delimiter is the element
-//! type's, and errors are plain messages.
+//! type's, errors are plain messages, and a multidimensional array is its own error, found before any element.
 
 /// Splits a one-dimensional array literal (`{1,NULL,"a b"}`, optionally prefixed with bounds such as `[0:1]=`)
 /// into its elements: `None` for an unquoted NULL, unquoted and unescaped text otherwise. The delimiter is the
-/// element type's `typdelim`: a comma for every built-in type except `box`, which uses a semicolon.
-pub(crate) fn split_array(text: &str, delimiter: u8, mut element: impl FnMut(Option<&str>)) -> Result<(), String> {
+/// element type's `typdelim`: a comma for every built-in type except `box`, which uses a semicolon. A
+/// multidimensional array is found before any element is given.
+pub(crate) fn split_array(text: &str, delimiter: u8, mut element: impl FnMut(Option<&str>)) -> Result<(), ArrayError> {
     let text = strip_bounds_prefix(text)?;
     if text.len() < 2 || !text.starts_with('{') || !text.ends_with('}') {
-        return Err(format!("Array {text} is not enclosed in braces"));
+        return Err(ArrayError::Malformed(format!("Array {text} is not enclosed in braces")));
+    }
+    // Postgres writes the elements of a multidimensional array as arrays themselves, and no element of a
+    // one-dimensional one starts with an unquoted brace
+    if text.starts_with("{{") {
+        return Err(ArrayError::Multidimensional);
     }
     let body = &text[1..text.len() - 1];
     if body.is_empty() {
@@ -46,22 +52,22 @@ pub(crate) fn split_array(text: &str, delimiter: u8, mut element: impl FnMut(Opt
                         let escaped = body[pos..]
                             .chars()
                             .next()
-                            .ok_or_else(|| format!("Array {text} ends inside an escape"))?;
+                            .ok_or_else(|| ArrayError::Malformed(format!("Array {text} ends inside an escape")))?;
                         buffer.push(escaped);
                         pos += escaped.len_utf8();
                     }
                     literal_start = pos;
                 }
-                // the outer braces are gone, so an unquoted brace can only open or close a nested array
+                // the outer braces are gone, and a nested array was found above
                 b'{' | b'}' if !in_quotes => {
-                    return Err(format!("Multidimensional array {text} is not supported"));
+                    return Err(ArrayError::Malformed(format!("Array {text} has an unquoted brace")));
                 }
                 byte if byte == delimiter && !in_quotes => break pos,
                 _ => pos += 1,
             }
         };
         if in_quotes {
-            return Err(format!("Array {text} has an unterminated quote"));
+            return Err(ArrayError::Malformed(format!("Array {text} has an unterminated quote")));
         }
         let value = if buffered {
             buffer.push_str(&body[literal_start..element_end]);
@@ -84,7 +90,7 @@ pub(crate) fn split_array(text: &str, delimiter: u8, mut element: impl FnMut(Opt
 
 /// Postgres prefixes an array with its bounds when a lower bound is not 1 (`[0:1]={7,8}`). The elements keep their
 /// order and the bounds are dropped; more than one bounds group means a multidimensional array.
-fn strip_bounds_prefix(text: &str) -> Result<&str, String> {
+fn strip_bounds_prefix(text: &str) -> Result<&str, ArrayError> {
     fn skip_integer(bytes: &[u8], mut index: usize) -> Option<usize> {
         if bytes.get(index) == Some(&b'-') {
             index += 1;
@@ -100,7 +106,7 @@ fn strip_bounds_prefix(text: &str) -> Result<&str, String> {
     if bytes.first() != Some(&b'[') {
         return Ok(text);
     }
-    let malformed = || format!("Array {text} has a malformed bounds prefix");
+    let malformed = || ArrayError::Malformed(format!("Array {text} has a malformed bounds prefix"));
     let mut groups = 0usize;
     let mut index = 0usize;
     while bytes.get(index) == Some(&b'[') {
@@ -119,16 +125,26 @@ fn strip_bounds_prefix(text: &str) -> Result<&str, String> {
         return Err(malformed());
     }
     if groups > 1 {
-        return Err(format!("Multidimensional array {text} is not supported"));
+        return Err(ArrayError::Multidimensional);
     }
     text.get(index + 1..).ok_or_else(malformed)
+}
+
+/// Why an array literal does not split into one dimension of elements.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArrayError {
+    /// an array of arrays, which a one-dimensional list column does not hold: Postgres lets any array column
+    /// hold one, whatever dimensions it declares
+    Multidimensional,
+    /// text that is not Postgres's array output
+    Malformed(String),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn elements(text: &str) -> Result<Vec<Option<String>>, String> {
+    fn elements(text: &str) -> Result<Vec<Option<String>>, ArrayError> {
         let mut out = Vec::new();
         split_array(text, b',', |element| out.push(element.map(str::to_owned)))?;
         Ok(out)
@@ -181,12 +197,9 @@ mod tests {
 
     #[test]
     fn rejects_multidimensional_and_malformed_arrays() {
-        assert!(elements("{{1,2},{3,4}}").unwrap_err().contains("ultidimensional"));
-        assert!(
-            elements("[1:2][1:2]={{1,2},{3,4}}")
-                .unwrap_err()
-                .contains("ultidimensional")
-        );
+        assert_eq!(elements("{{1,2},{3,4}}"), Err(ArrayError::Multidimensional));
+        assert_eq!(elements("[1:2][1:2]={{1,2},{3,4}}"), Err(ArrayError::Multidimensional));
+        assert!(matches!(elements("{1,{2}}"), Err(ArrayError::Malformed(_))));
         assert!(elements("[1:2={1,2}").is_err());
         assert!(elements("1,2").is_err());
         assert!(elements(r#"{"a}"#).is_err());

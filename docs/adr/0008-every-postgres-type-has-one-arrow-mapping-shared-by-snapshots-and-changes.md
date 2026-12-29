@@ -36,6 +36,9 @@ Decimal128 holds none of them.
 - json, uuid and types without an Arrow equivalent with Arrow's canonical extension types (ADBC, DuckDB's
   lossless export), or as plain types.
 - `infinity` dates and timestamps as an error, or as the latest and earliest values destinations hold.
+- A value no Arrow value of its column's type holds and that has no nearest one (a multidimensional array in a list
+  column, an interval past `MonthDayNano`'s nanoseconds) as an error, which stops the pipeline on data the caller
+  cannot change, or as NULL with a warning.
 
 ## Decision
 
@@ -100,12 +103,19 @@ Arrow has no infinity. A date or timestamp `infinity` becomes `9999-12-31 23:59:
 `datetime` and of the common warehouses. Other dates and timestamps are parsed by cdcx, since Postgres writes
 years before 1 as `BC` and years past 9999 with more digits, which Arrow's own parser rejects; Date32 and
 microsecond timestamps hold both. A time `24:00:00`, which Postgres accepts and Time64 does not, becomes
-`23:59:59.999999`. A value that does not convert exactly is an error naming the table and column: a timestamp
-past Arrow's microsecond range (about year 294000), a multidimensional array, or text that is not UTF-8.
+`23:59:59.999999`. These keep what the value means as closely as Arrow holds it. A value no Arrow value of its
+column's type holds and that has no nearest one is NULL, and the row is kept: the source's data is not cdcx's to
+fix, and the caller often cannot change it, so it never stops a read. A multidimensional array, which any array
+column accepts whatever dimensions it declares, is NULL in its list column. A read or a snapshot chunk warns once
+when it ends for each column that held such values, with the table, the column and the count, never a value. Text
+the server sent that is not what its type writes is an error naming the table and column. A timestamp past Arrow's
+microsecond range, which only Postgres's last years are (after year 294247, up to 294276), is read as `infinity`
+is, the latest timestamp destinations hold, and warned of as above: placeholders for "forever" are what land
+there.
 
 An interval is parsed from ISO 8601 by the `pg_interval` crate. Postgres keeps its months, days and
 microseconds apart, and so does `MonthDayNano`, so the value is exact. An interval whose time part passes
-`MonthDayNano`'s nanoseconds (about 2.5 million hours) is an error. An interval `infinity`, from Postgres 17 on,
+`MonthDayNano`'s nanoseconds (about 2.5 million hours) is NULL, warned of as above. An interval `infinity`, from Postgres 17 on,
 becomes every field at its largest, and `-infinity` every field at its smallest: the fields Postgres stores them
 as, which no finite interval has. Money text with `lc_monetary=C` always
 has two decimals, so `12.50` is 1250.

@@ -86,3 +86,70 @@ async fn logs_a_read_and_a_snapshot_chunk_without_row_values() {
     );
     assert_eq!(count("secret-label"), 0, "{lines:#?}");
 }
+
+#[tokio::test]
+async fn warns_once_per_column_of_values_read_as_null_without_their_values() {
+    let f = Fixture::new("shaped", &["CREATE TABLE shaped (id int PRIMARY KEY, cells int[])"]).await;
+    f.publish(&["shaped"]).await;
+    let start = f.position().await;
+    f.execute("INSERT INTO shaped VALUES (1, '{{1,2},{3,4}}'), (2, '{{98765,2}}'), (3, '{5}')")
+        .await;
+    let stop = f.position().await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["shaped"], start, stop)).await;
+    f.snapshot("shaped", 1).await;
+
+    let warnings: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(" WARN "))
+        .collect();
+    let multidimensional = warnings
+        .iter()
+        .filter(|line| {
+            line.contains("table=public.shaped")
+                && line.contains("column=cells")
+                && line.contains("count=2")
+                && line.contains("Multidimensional arrays")
+        })
+        .count();
+    // once for the read, once for the snapshot's one chunk
+    assert_eq!((multidimensional, warnings.len()), (2, 2), "{warnings:#?}");
+    assert!(!warnings.iter().any(|line| line.contains("98765")), "{warnings:#?}");
+}
+
+#[tokio::test]
+async fn warns_once_per_table_of_changes_from_a_partition_that_carried_no_key_of_the_table() {
+    let f = Fixture::new(
+        "keyless_part",
+        &[
+            "CREATE TABLE keyless_part (id int, region text, code int NOT NULL, PRIMARY KEY (id, region)) \
+             PARTITION BY LIST (region)",
+            "CREATE TABLE keyless_part_eu PARTITION OF keyless_part FOR VALUES IN ('eu')",
+            "CREATE UNIQUE INDEX keyless_part_eu_code ON keyless_part_eu (code)",
+            "ALTER TABLE keyless_part_eu REPLICA IDENTITY USING INDEX keyless_part_eu_code",
+            "CREATE PUBLICATION pub_keyless_part FOR TABLE keyless_part WITH (publish_via_partition_root = true)",
+            "SELECT pg_create_logical_replication_slot('slot_keyless_part', 'pgoutput')",
+            "INSERT INTO keyless_part VALUES (1, 'eu', 7), (2, 'eu', 8)",
+        ],
+    )
+    .await;
+    let start = f.position().await;
+    f.execute("DELETE FROM keyless_part WHERE id = 1").await;
+    f.execute("UPDATE keyless_part SET code = 80 WHERE id = 2").await;
+    let stop = f.position().await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["keyless_part"], start, stop)).await;
+
+    let warnings: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(" WARN "))
+        .collect();
+    assert!(
+        matches!(warnings.as_slice(), [line] if line.contains("table=public.keyless_part") && line.contains("changes=2")),
+        "{warnings:#?}"
+    );
+}

@@ -60,6 +60,13 @@ catalog when its Relation message arrives. A Relation message that flags no colu
 no key, fails the read at its position, naming it: the rows there have no identity to mark, and a read from after
 it, with a new snapshot, has one.
 
+A partition published through its root with a replica identity other than the root's key logs its own key's
+columns as the old key of its deletes and key changes, under the root, with the root's key columns NULL. The
+stream holds nothing more, and the source is not cdcx's to change, so failing would stop the pipeline for good. The
+read passes over such a delete, and over the delete of the old key of such an update, whose new row it yields
+whole, and warns once per table when it ends with the count, telling the caller that a new snapshot removes the
+rows they deleted. An update that also changed the root's key leaves its old row in the destination until then.
+
 A MySQL read names a row's columns by undoing, from the catalog, the DDL after it, and undoes the identity the
 same way. A primary key outranks every unique index, so only adding or dropping the primary key, or adding one of
 its columns, changes the identity of a table that has one. A table without one may change it with any index

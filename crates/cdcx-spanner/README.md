@@ -50,7 +50,7 @@ lost even so, or when the caller has to act.
 
 | Source event | What the change stream shows | What the caller does |
 |---|---|---|
-| A transaction excluded from change streams (`exclude_txn_from_change_streams`, allowed by `allow_txn_exclusion`) | Nothing | Leave `allow_txn_exclusion` off; take a new snapshot of a table such a transaction changed |
+| A transaction excluded from change streams (`exclude_txn_from_change_streams`, allowed by `allow_txn_exclusion`) | Nothing | Take a new snapshot of a table such a transaction changed |
 | A row deleted by a TTL policy, with the stream's `exclude_ttl_deletes` set | Nothing: the delete is left out, as the option asks | Nothing, if the destination keeps expired rows; otherwise leave the option off, and TTL deletes arrive as deletes |
 | A column added with a `DEFAULT`, or a generated column, whose values Spanner fills in for existing rows | Nothing for the existing rows; a generated column is never in a change record, so cdcx leaves it out of snapshots too | Take a new snapshot of the table after adding a column with a default |
 | A table renamed after the read's start, requested by its new name | Its changes before the rename, under the old name, which the read does not request, so it skips them | Take a new snapshot after a rename and read from the position it started at |
@@ -62,7 +62,7 @@ lost even so, or when the caller has to act.
 |---|---|---|
 | A read whose start is older than the stream's retention period (one day by default) | The read fails with Spanner's error | Take a new snapshot and read from the position it started at |
 | A table renamed after the read's start, requested by its old name | The read fails before it reads a row, as no table has the name | Request the table by its new name, take a new snapshot, and read from the position it started at |
-| A stream changed to record only changed columns, or to leave a requested table's columns out | The read fails before it reads a row, naming the option, or the table the stream does not watch with all its columns | Restore the stream's options; take a new snapshot if changes were missed |
+| A stream changed to record only changed columns, or to leave a requested table's columns out | The read fails before it reads a row, naming the option, or the table the stream does not watch with all its columns | Take a new snapshot of the table once the stream records whole rows of it again, and read from the position it started at |
 | A `TIMESTAMP` written with digits below a microsecond | The digits are dropped, as Arrow's microsecond timestamps hold every year Spanner does | None needed; keep the value in a `STRING` column if they matter |
 | A `PROTO` or `ENUM` column | Read as the serialized message and as the enum's number | Decode them with the proto descriptors |
 | A partition that sends nothing, not even a heartbeat, for 60 seconds | The read fails naming the partition | Retry the read |

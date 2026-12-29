@@ -510,19 +510,39 @@ async fn maps_enums_arrays_and_intervals() {
 }
 
 #[tokio::test]
-async fn fails_on_a_multidimensional_array() {
-    let f = Fixture::new("matrix", &["CREATE TABLE matrix (id int PRIMARY KEY, cells int[])"]).await;
+async fn reads_values_no_arrow_value_holds_as_null_in_changes_and_snapshots() {
+    let f = Fixture::new(
+        "matrix",
+        &["CREATE TABLE matrix (id int PRIMARY KEY, cells int[], span interval)"],
+    )
+    .await;
     f.publish(&["matrix"]).await;
     let start = f.position().await;
-    f.execute("INSERT INTO matrix VALUES (1, '{{1,2},{3,4}}')").await;
+    f.execute(
+        "INSERT INTO matrix VALUES (1, '{{1,2},{3,4}}', '1 hour'), (2, '{5,6}', '2600000 hours'), \
+         (3, '{7}', '2 hours')",
+    )
+    .await;
     let stop = f.position().await;
 
-    let err = f.read_err(f.options(&["matrix"], start, stop)).await;
+    let (batches, _) = f.read_all(f.options(&["matrix"], start, stop)).await;
+    let snapshot = f.snapshot("matrix", 10).await;
 
-    assert!(
-        err.contains("cells") && err.contains("public.matrix") && err.contains("ultidimensional"),
-        "{err}"
-    );
+    let expected = [
+        "id=1 cells=NULL span=1 hours",
+        "id=2 cells=[5, 6] span=NULL",
+        "id=3 cells=[7] span=2 hours",
+    ];
+    let changes: Vec<String> = batches
+        .iter()
+        .flat_map(|b| rows(b.batch(), &["id", "cells", "span"]))
+        .collect();
+    let snapshot: Vec<String> = snapshot
+        .iter()
+        .flat_map(|b| rows(b.batch(), &["id", "cells", "span"]))
+        .collect();
+    assert_eq!(changes, expected);
+    assert_eq!(snapshot, expected);
 }
 
 #[tokio::test]

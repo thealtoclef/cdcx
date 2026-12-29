@@ -21,8 +21,10 @@ use super::session::{
     read_table_oids, read_type_catalog, simple_query,
 };
 use super::table::{Relation, RowChange, TableBuffer, Tuple};
-use super::types::TypeCatalog;
-use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Failure, Operation, ReadTally, RelationMap, TableRef};
+use super::types::{TypeCatalog, warn_altered};
+use cdcx_core::{
+    AlteredValues, BatchSize, BatchStream, ChangeBatch, Failure, Operation, ReadTally, RelationMap, TableRef,
+};
 
 use crate::{Error, LOG_TARGET, Result};
 use cdcx_core::Error as CoreError;
@@ -243,6 +245,10 @@ pub struct PostgresReader {
     failure: Failure,
     /// what the read yielded, for the summary logged when it ends
     tally: ReadTally,
+    /// values read as null because no Arrow value holds them, for one warning per table, column and reason at the end
+    altered: AlteredValues,
+    /// per table, the deletes and key changes whose old key lacked the table's key, which the read passed over
+    unkeyed: BTreeMap<TableRef, u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -330,6 +336,8 @@ impl PostgresReader {
             stopping: false,
             failure: Failure::default(),
             tally: ReadTally::start(),
+            altered: AlteredValues::default(),
+            unkeyed: BTreeMap::new(),
         })
     }
 
@@ -403,6 +411,17 @@ impl PostgresReader {
                 // `None` without ending the read again
                 self.close().await;
                 self.stopping = false;
+                warn_altered(&self.altered);
+                for (table, count) in &self.unkeyed {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        %table,
+                        changes = count,
+                        "Deletes or key changes from a partition whose replica identity is not its table's key \
+                         carried no key of the table, so they were not read; take a new snapshot of the table to \
+                         remove the rows they deleted"
+                    );
+                }
                 tracing::info!(
                     target: LOG_TARGET,
                     slot = %self.options.slot,
@@ -621,6 +640,14 @@ impl PostgresReader {
             lsn: Lsn::from(lsn).to_string(),
             message: "row change outside a transaction".to_owned(),
         })?;
+        // a partition whose replica identity is not its table's key logs its own key's columns under the root, so
+        // the table's key columns are NULL: no row of the table can be named, and the stream holds nothing more
+        if let Tuple::Key(key) = tuple
+            && relation.lacks_key(key)
+        {
+            *self.unkeyed.entry(relation.table.clone()).or_default() += 1;
+            return Ok(());
+        }
         let position = self.position;
         let buffer = &mut self
             .buffers
@@ -656,7 +683,7 @@ impl PostgresReader {
                 .values()
                 .map(|other| other.resume)
                 .fold(self.position, Lsn::min);
-            self.pending.push_back(buffered.rows.finish(resume)?);
+            self.pending.push_back(buffered.rows.finish(resume, &mut self.altered)?);
         }
         Ok(())
     }
@@ -669,7 +696,7 @@ impl PostgresReader {
         let mut resume = self.position;
         let mut batches = Vec::with_capacity(buffered.len());
         for buffered in buffered.into_iter().rev() {
-            batches.push(buffered.rows.finish(resume)?);
+            batches.push(buffered.rows.finish(resume, &mut self.altered)?);
             resume = resume.min(buffered.resume);
         }
         self.pending.extend(batches.into_iter().rev());

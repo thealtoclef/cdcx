@@ -741,8 +741,8 @@ async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
     let f = Fixture::new(
         "snap_broken",
         &[
-            "CREATE TABLE snap_broken (id int PRIMARY KEY, grid int[])",
-            "INSERT INTO snap_broken VALUES (1, '{{1}}'), (2, '{1}')",
+            "CREATE TABLE snap_broken (id int PRIMARY KEY)",
+            "INSERT INTO snap_broken VALUES (1), (2)",
         ],
     )
     .await;
@@ -756,6 +756,7 @@ async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
         batch_bytes: MAX_BATCH_BYTES,
     };
     let mut snapshot = PostgresSnapshot::start(&f.connection, options).await.unwrap();
+    f.execute("DROP TABLE snap_broken").await;
 
     let first = snapshot.next_batch().await;
     let second = snapshot.next_batch().await;
