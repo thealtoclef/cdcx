@@ -237,20 +237,39 @@ async fn reads_rows_written_before_a_conversion_from_utf8mb3_to_utf8mb4() {
 }
 
 #[tokio::test]
-async fn fails_on_rows_written_in_latin1_before_a_conversion_to_utf8mb4() {
+async fn reads_rows_written_in_latin1_before_a_conversion_to_utf8mb4() {
     let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, label varchar(10)) CHARACTER SET latin1"]).await;
     let start = f.position(File).await;
     // its latin1 bytes are also valid UTF-8, for another text: only the character set the binlog gives tells
     f.execute("INSERT INTO items VALUES (1, 'Ã©')").await;
     f.execute("ALTER TABLE items CONVERT TO CHARACTER SET utf8mb4").await;
+    f.execute("INSERT INTO items VALUES (2, 'é')").await;
     let stop = f.position(File).await;
 
-    let err = f.read_err(f.options(&["items"], start, stop)).await;
+    let (batches, _) = f.read_all(f.options(&["items"], start, stop)).await;
 
-    assert!(
-        err.contains("test.items") && err.contains("label") && err.contains("latin1"),
-        "{err}"
-    );
+    assert_eq!(all(&batches, &["id", "label"]), ["id=1 label=Ã©", "id=2 label=é"]);
+}
+
+#[tokio::test]
+async fn reads_text_in_legacy_character_sets_alike_from_a_snapshot_and_a_change() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, \
+         western varchar(10) CHARACTER SET latin1, cyrillic varchar(10) CHARACTER SET cp1251, \
+         japanese varchar(10) CHARACTER SET sjis, chinese varchar(10) CHARACTER SET gbk, \
+         wide varchar(10) CHARACTER SET utf16, widest varchar(10) CHARACTER SET utf32)"])
+    .await;
+    let start = f.position(File).await;
+    f.execute("INSERT INTO items VALUES (1, 'café €', 'Да', '日本', '中文', 'A☺', '😀')")
+        .await;
+    let stop = f.position(File).await;
+    let columns = ["id", "western", "cyrillic", "japanese", "chinese", "wide", "widest"];
+
+    let (batches, _) = f.read_all(f.options(&["items"], start, stop)).await;
+    let snapshot = f.snapshot("items", 10).await;
+
+    let expected = ["id=1 western=café € cyrillic=Да japanese=日本 chinese=中文 wide=A☺ widest=😀"];
+    assert_eq!(all(&batches, &columns), expected);
+    assert_eq!(rows(snapshot[0].batch(), &columns), expected);
 }
 
 #[tokio::test]

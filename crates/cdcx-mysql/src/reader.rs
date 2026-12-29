@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cdcx_core::{BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, Operation, ReadTally, TableRef};
+use cdcx_core::{
+    AlteredValues, BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, Operation, ReadTally, TableRef,
+};
 use futures_util::StreamExt;
 use mysql_async::binlog::events::{
     AnonymousGtidEvent, BinlogEventHeader, Event, EventData, GtidEvent, OptionalMetaExtractor, RowsEventData,
@@ -14,13 +16,14 @@ use mysql_common::collations::{Collation, CollationId};
 
 use crate::ddl::{ColumnChange, Ddl, is_statement_change, parse_ddl};
 use crate::history::{TableHistory, TableState};
+use crate::json_diff::apply_json_edits;
 use crate::position::{BinlogFile, FilePosition, Gtid, GtidSet, MysqlPosition, PositionKind, gtid_of};
 use crate::session::{
     check_replica, check_server, check_server_uuid, check_start_available, connect, disconnect, parse_opts,
     read_binlog_ends, read_position, read_relations, read_server_uuid, read_status,
 };
 use crate::table::{Relation, TableBuffer};
-use crate::types::{Cell, MysqlType, row_size};
+use crate::types::{Altered, Cell, Charset, row_size, warn_altered};
 use crate::xa::{
     TransactionAt, XaEvent, XaStatement, XaStep, match_commits, read_xa_prepare, read_xa_statement, take_prepares,
 };
@@ -124,7 +127,7 @@ pub struct MysqlReader {
     /// the binlog position of each DDL the histories undo, to name it in an error
     ddl_positions: HashMap<u64, BinlogFile>,
     /// the requested table each binlog table id maps, with its columns then, or `None` for a table the read skips
-    table_ids: HashMap<u64, Option<(TableRef, Arc<Relation>)>>,
+    table_ids: HashMap<u64, Option<MappedTable>>,
     /// whether the transaction began with a `BEGIN` or `XA START` query, which an XID event, a `COMMIT` or
     /// `ROLLBACK` query, or an XA prepare ends; a DDL statement is a transaction of its own, without either
     in_begin: bool,
@@ -152,6 +155,40 @@ pub struct MysqlReader {
     tally: ReadTally,
     /// row changes written as SQL statements, whose rows the read cannot see: how many, and where the first was
     statement_changes: (u64, Option<String>),
+    /// values read other than as the source wrote them, for one warning per table, column and reason at the end
+    altered: AlteredValues,
+}
+
+/// Rebuilds each JSON value of an after image that a partial update wrote as edits, from the before image's
+/// document; edits that do not fit it leave the value null, counted as altered.
+fn apply_partial_json(before: Option<&DecodedRow>, after: &mut DecodedRow) {
+    for (index, cell) in after.cells.iter_mut().enumerate() {
+        let Some(Cell::JsonEdits(edits)) = cell else {
+            continue;
+        };
+        let document = match before.and_then(|before| before.cells.get(index)) {
+            Some(Some(Cell::Text(document))) => apply_json_edits(document, edits).ok(),
+            _ => None,
+        };
+        if document.is_none() {
+            after.altered.push((index, Altered::UnappliedJsonEdits));
+        }
+        *cell = document.map(Cell::Text);
+    }
+}
+
+/// A requested table a table map announced, with the character set of each column's values in its rows.
+#[derive(Clone)]
+struct MappedTable {
+    table: TableRef,
+    relation: Arc<Relation>,
+    charsets: Arc<[Charset]>,
+}
+
+/// A row image's cells, and the columns whose value was read other than as written, with why.
+struct DecodedRow {
+    cells: Vec<Option<Cell>>,
+    altered: Vec<(usize, Altered)>,
 }
 
 struct Buffered {
@@ -312,6 +349,7 @@ impl MysqlReader {
             failure: Failure::default(),
             tally: ReadTally::start(),
             statement_changes: (0, None),
+            altered: AlteredValues::default(),
         })
     }
 
@@ -659,20 +697,20 @@ impl MysqlReader {
                 },
                 RedefinedFailure::Metadata(message) => self.protocol(log_pos, message),
             })?;
-            check_charsets(relation, table_map).map_err(|failure| match failure {
-                CharsetFailure::Unreadable { column, charset } => Error::Decode {
-                    table: table.to_string(),
-                    column,
-                    position: format!("binlog position {}", self.at(log_pos)),
-                    message: format!(
-                        "its values were written in character set {charset}; cdcx reads utf8mb4, utf8mb3 and ascii, and binary values that hold UTF-8, so \
-                         take a new snapshot of the table and read its changes from after its conversion"
-                    ),
-                },
-                CharsetFailure::Metadata(message) => self.protocol(log_pos, message),
-            })?;
         }
-        self.table_ids.insert(table_map.table_id(), resolved);
+        let mapped = match resolved {
+            Some((table, relation)) => {
+                let charsets =
+                    read_charsets(&relation, table_map).map_err(|message| self.protocol(log_pos, message))?;
+                Some(MappedTable {
+                    table,
+                    relation,
+                    charsets,
+                })
+            }
+            None => None,
+        };
+        self.table_ids.insert(table_map.table_id(), mapped);
         Ok(())
     }
 
@@ -729,10 +767,10 @@ impl MysqlReader {
                 statements = count,
                 first = %first,
                 "Row changes were logged as SQL statements by a session with binlog_format STATEMENT or MIXED, so \
-                 their rows are not in the binlog; keep every session in ROW format and take a new snapshot of the \
-                 tables they changed"
+                 their rows are not in the binlog; take a new snapshot of the tables they changed"
             );
         }
+        warn_altered(&self.altered);
         tracing::info!(
             target: LOG_TARGET,
             position = %self.resume(),
@@ -767,7 +805,11 @@ impl MysqlReader {
     }
 
     fn append_rows(&mut self, log_pos: u32, rows: &RowsEventData<'_>) -> Result<()> {
-        let Some((table, relation)) = self.table_ids.get(&rows.table_id()).cloned().ok_or_else(|| {
+        let Some(MappedTable {
+            table,
+            relation,
+            charsets,
+        }) = self.table_ids.get(&rows.table_id()).cloned().ok_or_else(|| {
             self.protocol(
                 log_pos,
                 format!("rows of table id {} before its table map", rows.table_id()),
@@ -791,11 +833,22 @@ impl MysqlReader {
         for row in rows.rows(&table_map) {
             let (before, after) = row.map_err(|source| self.protocol(log_pos, source.to_string()))?;
             let before = before
-                .map(|row| self.decode_row(&table, &relation, row, log_pos))
+                .map(|row| self.decode_row(&table, &relation, &charsets, row, log_pos))
                 .transpose()?;
-            let after = after
-                .map(|row| self.decode_row(&table, &relation, row, log_pos))
+            let mut after = after
+                .map(|row| self.decode_row(&table, &relation, &charsets, row, log_pos))
                 .transpose()?;
+            if let Some(after) = &mut after {
+                apply_partial_json(before.as_ref(), after);
+            }
+            // the row image the change yields: an update's after image, a delete's before image
+            if let Some(DecodedRow { altered, .. }) = after.as_ref().or(before.as_ref()) {
+                for &(index, why) in altered {
+                    self.altered.count(&table, &relation.columns[index].name, why.reason());
+                }
+            }
+            let before = before.map(|row| row.cells);
+            let after = after.map(|row| row.cells);
             match (before, after) {
                 (None, Some(after)) => changes.push((Operation::Insert, after)),
                 (Some(before), None) => changes.push((Operation::Delete, before)),
@@ -848,25 +901,34 @@ impl MysqlReader {
         &self,
         table: &TableRef,
         relation: &Relation,
+        charsets: &[Charset],
         mut row: BinlogRow,
         log_pos: u32,
-    ) -> Result<Vec<Option<Cell>>> {
-        relation
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                let value = row.take(index).ok_or_else(|| {
-                    self.protocol(log_pos, format!("column {} missing from the row image", column.name))
-                })?;
-                column.mysql_type.decode_binlog(value).map_err(|message| Error::Decode {
+    ) -> Result<DecodedRow> {
+        let mut decoded = DecodedRow {
+            cells: Vec::with_capacity(relation.columns.len()),
+            altered: Vec::new(),
+        };
+        for (index, column) in relation.columns.iter().enumerate() {
+            let value = row
+                .take(index)
+                .ok_or_else(|| self.protocol(log_pos, format!("column {} missing from the row image", column.name)))?;
+            let charset = charsets.get(index).copied().unwrap_or(Charset::UTF_8);
+            let value = column
+                .mysql_type
+                .decode_binlog(value, charset)
+                .map_err(|message| Error::Decode {
                     table: table.to_string(),
                     column: column.name.clone(),
                     position: format!("binlog position {}", self.at(log_pos)),
                     message,
-                })
-            })
-            .collect()
+                })?;
+            if let Some(why) = value.altered {
+                decoded.altered.push((index, why));
+            }
+            decoded.cells.push(value.cell);
+        }
+        Ok(decoded)
     }
 
     fn append(
@@ -1478,49 +1540,30 @@ async fn scan_stream(
     scanned.map(|()| scan)
 }
 
-/// Why a table map's character sets cannot be read as text.
-enum CharsetFailure {
-    Unreadable { column: String, charset: String },
-    Metadata(String),
-}
-
-/// Checks the character set the binlog gives for each text column's values: rows written before a conversion (`CONVERT
-/// TO CHARACTER SET`) carry their old encoding, which the catalog no longer shows, and a latin1 value can be valid
-/// UTF-8 for another text.
-fn check_charsets(relation: &Relation, table_map: &TableMapEvent<'_>) -> std::result::Result<(), CharsetFailure> {
-    let metadata = |e: std::io::Error| CharsetFailure::Metadata(format!("table map metadata: {e}"));
+/// The character set of each column's values in a table map's rows, UTF-8 for a column that is not text: rows
+/// written before a conversion (`CONVERT TO CHARACTER SET`) carry their old one, which the catalog no longer shows.
+fn read_charsets(relation: &Relation, table_map: &TableMapEvent<'_>) -> std::result::Result<Arc<[Charset]>, String> {
+    let metadata = |e: std::io::Error| format!("table map metadata: {e}");
     let extractor = OptionalMetaExtractor::new(table_map.iter_optional_meta()).map_err(metadata)?;
     // in the order of the character columns, as mysql_common's row decoding takes them
-    let mut charsets = extractor.iter_charset();
+    let mut ids = extractor.iter_charset();
+    let mut charsets = Vec::with_capacity(relation.columns.len());
     for (index, column) in relation.columns.iter().enumerate() {
         let column_type = table_map
             .get_column_type(index)
-            .map_err(|e| CharsetFailure::Metadata(format!("column {}: {e}", column.name)))?;
+            .map_err(|e| format!("column {}: {e}", column.name))?;
         if !column_type.is_some_and(|column_type| column_type.is_character_type()) {
+            charsets.push(Charset::UTF_8);
             continue;
         }
-        let id = charsets
+        let id = ids
             .next()
             .transpose()
             .map_err(metadata)?
-            .ok_or_else(|| CharsetFailure::Metadata(format!("no character set for column {}", column.name)))?;
-        if column.mysql_type != MysqlType::Text {
-            continue;
-        }
-        let charset = Collation::from(CollationId::from(id)).charset;
-        // binary values decode as UTF-8 or fail, as a conversion from binary to text checks them
-        if !matches!(charset, "utf8mb4" | "utf8mb3" | "utf8" | "ascii" | "binary") {
-            return Err(CharsetFailure::Unreadable {
-                column: column.name.clone(),
-                charset: if charset.is_empty() {
-                    format!("of collation {id}")
-                } else {
-                    charset.to_owned()
-                },
-            });
-        }
+            .ok_or_else(|| format!("no character set for column {}", column.name))?;
+        charsets.push(Charset::from_mysql(Collation::from(CollationId::from(id)).charset));
     }
-    Ok(())
+    Ok(charsets.into())
 }
 
 enum RedefinedFailure {

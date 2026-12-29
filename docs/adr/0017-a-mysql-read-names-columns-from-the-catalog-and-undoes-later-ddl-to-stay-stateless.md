@@ -41,8 +41,8 @@ of the same signedness, a decimal of no more digits on either side of the point.
 cast.
 
 A character set conversion keeps the columns: each table map gives the character set its rows were written in,
-and a text column written in one cdcx does not read (latin1 before a conversion to utf8mb4) fails the read naming
-the column, as its bytes can be valid UTF-8 for another text.
+and each text value is decoded from it, so rows written in latin1 before a conversion to utf8mb4 read as the text
+they hold, never as the other text their bytes can also be in UTF-8.
 
 A `DROP TABLE` (or `DROP DATABASE`) of a requested table under the name it had then, after the read's start, fails
 the read before it reads a row (`TableDropped`): the destination holds the dropped table's rows, which no change

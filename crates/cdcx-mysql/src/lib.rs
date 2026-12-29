@@ -3,6 +3,7 @@
 mod ddl;
 mod error;
 mod history;
+mod json_diff;
 mod position;
 mod reader;
 mod session;

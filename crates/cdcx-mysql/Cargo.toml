@@ -12,6 +12,7 @@ arrow-buffer.workspace = true
 arrow-cast.workspace = true
 arrow-schema.workspace = true
 cdcx-core.workspace = true
+encoding_rs.workspace = true
 futures-util.workspace = true
 mysql_async.workspace = true
 mysql_common.workspace = true

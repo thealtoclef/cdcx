@@ -8,6 +8,12 @@ which the decoder writes as MySQL's text does, as a snapshot reads it: a decimal
 string, any other as `base64:type<n>:<data>`. A JSON number keeps every digit it has (`serde_json`'s
 `arbitrary_precision`), so a decimal in a document is not rounded to a double. A snapshot row and a change of the same row must be equal.
 
+Outside strict `sql_mode`, MySQL stores dates no calendar holds: the zero date `0000-00-00`, a zero datetime or
+timestamp, dates with a zero month or day (`2024-00-00`, `2024-05-00`), and under `ALLOW_INVALID_DATES` days past
+their month's end (`2020-02-31`). The binlog writes a zero `timestamp` as
+epoch second 0. No Arrow date holds them, and destinations reject them. The source's data is not cdcx's to fix,
+and the caller often cannot change it: one such row must not stop a snapshot or a read.
+
 ## Considered Options
 
 - Read snapshots in the text protocol and parse text; or the binary protocol, whose values arrive typed.
@@ -16,6 +22,14 @@ string, any other as `base64:type<n>:<data>`. A JSON number keeps every digit it
   `unsigned`; they differ on `bit` (bytes, or UInt64), `time` (Time64, or text), `tinyint(1)` (Boolean, or an
   integer), `enum` (text, or a dictionary) and `json` (tagged `arrow.json`, or plain text).
 - Plan snapshot chunks by arithmetic on the key's range, or by walking the key's index.
+- Read text in a character set other than UTF-8 as an error naming the column, or decode it: with
+  `encoding_rs`, Firefox's implementation of the WHATWG encodings, or with ICU's converters, which need a C library.
+- Read such a date as an error naming the column, as a sentinel date (the epoch, `0001-01-01`), as the first day
+  of its month or year, as text, or as NULL with a warning. Debezium reads a date with a zero year, month or day
+  as NULL in a nullable column and as the epoch in a `NOT NULL` one, and a day past its month's end as the epoch
+  or as an error, by option. An error stops the pipeline on a value the caller cannot change, a sentinel or a
+  first day invents a date the row never held and a destination cannot tell from a real one, and text gives one
+  column two types. NULL loses the year and month a partial date holds.
 
 ## Decision
 
@@ -45,8 +59,22 @@ cdcx follows what the references agree on, ADBC where they differ, and DuckDB wh
 unless the choice loses a value: a `time` is a Duration, as no time of day holds its ±838 hours, and a
 `tinyint(1)` stays an integer, as the catalog cannot tell MySQL's `BOOLEAN` from a column that holds any number.
 
-Strings are read in utf8mb4, utf8mb3 and ascii; another character set fails naming the column. A zero date
-(`0000-00-00`) fails naming the column, as no Arrow date holds it.
+Text in any character set is read as Utf8. A snapshot reads it as the server converts it to the connection's
+utf8mb4; a change decodes its bytes from the character set its table map gives, with `encoding_rs`, which decodes
+the WHATWG encodings: latin1 as Windows-1252, which MySQL's latin1 is, the other legacy single-byte and East Asian
+character sets, and UTF-16; utf32 is decoded directly. Bytes not valid in their character set become U+FFFD, and
+in a character set none of these decode (dec8, swe7, armscii8, ...), which each hold ASCII, every byte outside ASCII
+does; such values are counted and warned of like zero dates.
+
+A zero date, datetime or timestamp, a date with a zero month or day, and a day past its month's end are read as
+NULL, in a snapshot and a change alike, in a nullable or a `NOT NULL` column, and the row is kept; a binlog `timestamp` of epoch second 0 is the zero timestamp, since MySQL's
+timestamps start a second after the epoch, never `1970-01-01`. A snapshot chunk or a read warns once when it ends
+for each column that held such values, with the table, the column and the count, never a value.
+
+A partial JSON update, which `binlog_row_value_options=PARTIAL_JSON` writes as edits of the document (replace,
+insert or remove at a path), is read whole: the edits are applied, in order, to the document in the row's full
+before image, as a replica applies them. Edits that do not fit that document leave the value NULL, counted and
+warned of like a zero date.
 
 A snapshot reads the binary protocol in a session with `time_zone='+00:00'`, so a `timestamp` arrives as the UTC
 instant the binlog's epoch seconds name. Chunks are planned by the core planner, walking the row identity's index
@@ -64,3 +92,4 @@ is followed. Its rows' `_cdc_commit_ts` is the statement's start time, read in t
 - A snapshot row and a change of the same row have the same schema and values, tested for every type but
   `vector`.
 - A page holds no lock beyond the metadata lock any read takes while it runs, and no transaction between pages.
+- A zero date and a SQL NULL are the same in a batch; the warning's count tells the caller how many there were.

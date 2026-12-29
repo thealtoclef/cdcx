@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cdcx_core::{
-    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page, ReadTally,
-    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts, TableRef, check_chunk_key,
-    check_chunk_partition, require_key_values, size_next_page,
+    AlteredValues, BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page,
+    ReadTally, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts, TableRef,
+    check_chunk_key, check_chunk_partition, require_key_values, size_next_page,
 };
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Value};
@@ -14,7 +14,7 @@ use crate::session::{
     read_table, required, text, unexpected,
 };
 use crate::table::{Relation, TableBuffer};
-use crate::types::{Cell, Source};
+use crate::types::{Source, warn_altered};
 use crate::{Error, LOG_TARGET, Result};
 
 /// A snapshot row's position: before every change.
@@ -372,6 +372,8 @@ pub struct MysqlSnapshot {
     failure: Failure,
     /// what the chunk yielded, for the summary logged when it ends
     tally: ReadTally,
+    /// values read other than as the source wrote them, for one warning per column and reason when it ends
+    altered: AlteredValues,
 }
 
 impl MysqlSnapshot {
@@ -416,6 +418,7 @@ impl MysqlSnapshot {
             limits,
             failure: Failure::default(),
             tally: ReadTally::start(),
+            altered: AlteredValues::default(),
         })
     }
 
@@ -452,6 +455,7 @@ impl MysqlSnapshot {
     }
 
     fn log_end(&self) {
+        warn_altered(&self.altered);
         tracing::info!(
             target: LOG_TARGET,
             table = %self.chunk.table,
@@ -524,23 +528,23 @@ impl MysqlSnapshot {
             if full {
                 break;
             }
-            let cells = relation
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    let value = row.as_ref(index).cloned().unwrap_or(Value::NULL);
-                    column
-                        .mysql_type
-                        .decode(value, Source::Snapshot)
-                        .map_err(|message| Error::Decode {
-                            table: table.to_string(),
-                            column: column.name.clone(),
-                            position: "a snapshot".to_owned(),
-                            message,
-                        })
-                })
-                .collect::<Result<Vec<Option<Cell>>>>()?;
+            let mut cells = Vec::with_capacity(relation.columns.len());
+            for (index, column) in relation.columns.iter().enumerate() {
+                let value = row.as_ref(index).cloned().unwrap_or(Value::NULL);
+                let value = column
+                    .mysql_type
+                    .decode(value, Source::Snapshot)
+                    .map_err(|message| Error::Decode {
+                        table: table.to_string(),
+                        column: column.name.clone(),
+                        position: "a snapshot".to_owned(),
+                        message,
+                    })?;
+                if let Some(why) = value.altered {
+                    self.altered.count(&table, &column.name, why.reason());
+                }
+                cells.push(value.cell);
+            }
             buffer.append(Operation::Snapshot, commit_timestamp_nanos, SNAPSHOT_POSITION, cells);
             let offset = relation.columns.len();
             last = Some(

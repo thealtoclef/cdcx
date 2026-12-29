@@ -234,7 +234,7 @@ pub(crate) async fn check_replica(conn: &mut Conn, replica: bool) -> Result<()> 
 pub(crate) async fn check_server(conn: &mut Conn, kind: PositionKind, replica: bool) -> Result<()> {
     check_version(conn.server_version())?;
     const QUERY: &str = "SELECT @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image, \
-                         @@GLOBAL.binlog_row_value_options, @@GLOBAL.gtid_mode";
+                         @@GLOBAL.gtid_mode";
     let rows = query_rows(conn, QUERY).await?;
     let row = rows.first().ok_or_else(|| unexpected(QUERY, "no row".to_owned()))?;
     let setting = |index| text(row, index, QUERY).map(Option::unwrap_or_default);
@@ -251,16 +251,10 @@ pub(crate) async fn check_server(conn: &mut Conn, kind: PositionKind, replica: b
         "FULL",
         "a change carries every column only in a full row image",
     )?;
-    expect_setting(
-        "binlog_row_value_options",
-        setting(3)?,
-        "",
-        "a partial JSON update carries only the change to the document",
-    )?;
     if kind == PositionKind::Gtid {
         expect_setting(
             "gtid_mode",
-            setting(4)?,
+            setting(3)?,
             "ON",
             "a GTID set names every transaction only when each has a GTID",
         )?;

@@ -163,3 +163,40 @@ async fn warns_once_of_row_changes_written_as_statements() {
         "{warnings:#?}"
     );
 }
+
+#[tokio::test]
+async fn warns_once_per_column_of_zero_dates_read_as_null_without_their_values() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, day date, at datetime)"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute(
+        "SET SESSION sql_mode = ''; INSERT INTO items VALUES \
+         (1, '0000-00-00', '2024-01-01 00:00:00'), (2, '2024-07-00', '0000-00-00 00:00:00'), \
+         (3, '0000-00-00', '2024-01-01 00:00:00')",
+    )
+    .await;
+    let stop = f.position(PositionKind::File).await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["items"], start, stop)).await;
+    f.snapshot("items", 1).await;
+
+    let warnings = captured.warnings();
+    let zero = |column: &str, count: u32| {
+        warnings
+            .iter()
+            .filter(|line| {
+                line.contains("table=test.items")
+                    && line.contains(&format!("column={column} "))
+                    && line.contains(&format!("count={count}"))
+                    && line.contains("Zero dates")
+            })
+            .count()
+    };
+    // once for the read, once for the snapshot's one chunk
+    assert_eq!(
+        (zero("day", 3), zero("at", 1), warnings.len()),
+        (2, 2, 4),
+        "{warnings:#?}"
+    );
+    assert!(!warnings.iter().any(|line| line.contains("2024-07")), "{warnings:#?}");
+}

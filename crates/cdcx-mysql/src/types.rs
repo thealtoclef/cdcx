@@ -55,12 +55,16 @@ use arrow_array::builder::{
 };
 use arrow_array::{ArrayRef, StringArray};
 use arrow_schema::ArrowError;
-use cdcx_core::ColumnType;
 use cdcx_core::types::{TIMESTAMP_ZONE, cast_text};
+use cdcx_core::{AlteredValues, ColumnType};
+use encoding_rs::Encoding;
 use mysql_async::Value;
 use mysql_async::binlog::jsonb::{JsonContainer, JsonDom, JsonNumber, JsonScalar};
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::consts::ColumnType as BinlogType;
+
+use crate::LOG_TARGET;
+use crate::json_diff::JsonEdit;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -83,7 +87,8 @@ pub(crate) enum MysqlType {
     Timestamp,
     Time,
     Year,
-    /// a string in a character set cdcx reads as UTF-8
+    /// a string, in any character set: a snapshot reads it converted to UTF-8 by the server, the binlog in the
+    /// character set its table map gives
     Text,
     Binary,
     /// `binary(n)`, which the binlog writes without its trailing zero bytes and a query with them
@@ -103,6 +108,169 @@ pub(crate) enum Source {
     Snapshot,
 }
 
+/// A decoded value, and why it differs from what the source wrote, when it does.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Decoded {
+    /// the value; `None` is a null
+    pub(crate) cell: Option<Cell>,
+    pub(crate) altered: Option<Altered>,
+}
+
+impl Decoded {
+    fn value(cell: Option<Cell>) -> Self {
+        Self { cell, altered: None }
+    }
+
+    fn null(altered: Altered) -> Self {
+        Self {
+            cell: None,
+            altered: Some(altered),
+        }
+    }
+}
+
+/// Why a value was read other than as the source wrote it. The source's data is not cdcx's to fix, so such a value
+/// never fails a read: it is read as close as Arrow holds it, never as an invented value, and counted for a warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Altered {
+    /// a zero date, one with a zero month or day, or a day past its month's end, read as null
+    InvalidDate,
+    /// text with bytes not valid in its character set, read with U+FFFD in place of each invalid sequence
+    InvalidText,
+    /// text in a character set no decoder here reads, read with U+FFFD in place of each byte outside ASCII
+    UndecodedCharset,
+    /// a partial JSON update whose edits do not fit the before image's document, read as null
+    UnappliedJsonEdits,
+}
+
+impl Altered {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidDate => {
+                "Zero dates, dates with a zero month or day, or days past their month's end, which MySQL accepts \
+                 outside strict mode and no calendar holds, were read as null"
+            }
+            Self::InvalidText => {
+                "Text with bytes not valid in its character set was read with U+FFFD in place of each invalid \
+                 sequence"
+            }
+            Self::UnappliedJsonEdits => {
+                "Partial JSON updates whose edits did not fit the row's document before them were read as null"
+            }
+            Self::UndecodedCharset => {
+                "Text in a character set cdcx does not decode was read with U+FFFD in place of each byte outside \
+                 ASCII"
+            }
+        }
+    }
+}
+
+/// The character set the binlog wrote a text column's values in, which its table map gives: rows written before a
+/// conversion (`CONVERT TO CHARACTER SET`) carry their old one, which the catalog no longer shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Charset {
+    /// one `encoding_rs` decodes; MySQL's latin1 is Windows-1252, as its documentation says
+    Encoding(&'static Encoding),
+    /// utf32, which no encoding of the WHATWG standard `encoding_rs` implements is
+    Utf32,
+    /// a character set no decoder here reads (dec8, swe7, armscii8, ...); each holds ASCII
+    Ascii,
+}
+
+impl Charset {
+    /// What a snapshot reads text in: the server converts it to the connection's utf8mb4
+    pub(crate) const UTF_8: Self = Self::Encoding(encoding_rs::UTF_8);
+
+    /// The character set MySQL names `name`.
+    pub(crate) fn from_mysql(name: &str) -> Self {
+        let encoding = match name {
+            // a text column's rows written while it was binary hold whatever bytes were stored
+            "utf8mb4" | "utf8mb3" | "utf8" | "ascii" | "binary" => return Self::UTF_8,
+            "latin1" => encoding_rs::WINDOWS_1252,
+            "latin2" => encoding_rs::ISO_8859_2,
+            "latin5" => encoding_rs::WINDOWS_1254,
+            "latin7" => encoding_rs::ISO_8859_13,
+            "cp1250" => encoding_rs::WINDOWS_1250,
+            "cp1251" => encoding_rs::WINDOWS_1251,
+            "cp1256" => encoding_rs::WINDOWS_1256,
+            "cp1257" => encoding_rs::WINDOWS_1257,
+            "cp866" => encoding_rs::IBM866,
+            "greek" => encoding_rs::ISO_8859_7,
+            "hebrew" => encoding_rs::ISO_8859_8,
+            "koi8r" => encoding_rs::KOI8_R,
+            "koi8u" => encoding_rs::KOI8_U,
+            "macroman" => encoding_rs::MACINTOSH,
+            "tis620" => encoding_rs::WINDOWS_874,
+            // the WHATWG Shift_JIS is Windows-31J, MySQL's cp932, a superset of its sjis
+            "sjis" | "cp932" => encoding_rs::SHIFT_JIS,
+            "ujis" | "eucjpms" => encoding_rs::EUC_JP,
+            "euckr" => encoding_rs::EUC_KR,
+            "gb2312" | "gbk" => encoding_rs::GBK,
+            "gb18030" => encoding_rs::GB18030,
+            "big5" => encoding_rs::BIG5,
+            "ucs2" | "utf16" => encoding_rs::UTF_16BE,
+            "utf16le" => encoding_rs::UTF_16LE,
+            "utf32" => return Self::Utf32,
+            _ => return Self::Ascii,
+        };
+        Self::Encoding(encoding)
+    }
+
+    /// The text of `bytes`, and why it differs from them when some could not be decoded.
+    fn decode(self, bytes: &[u8]) -> (String, Option<Altered>) {
+        let replaced = |text: String, altered| {
+            let why = text.contains(char::REPLACEMENT_CHARACTER).then_some(altered);
+            (text, why)
+        };
+        match self {
+            Self::Encoding(encoding) => {
+                let (text, had_errors) = encoding.decode_without_bom_handling(bytes);
+                (text.into_owned(), had_errors.then_some(Altered::InvalidText))
+            }
+            Self::Utf32 => {
+                let mut chunks = bytes.chunks(4);
+                let text = chunks
+                    .by_ref()
+                    .map(|chunk| {
+                        <[u8; 4]>::try_from(chunk)
+                            .ok()
+                            .and_then(|word| char::from_u32(u32::from_be_bytes(word)))
+                            .unwrap_or(char::REPLACEMENT_CHARACTER)
+                    })
+                    .collect();
+                replaced(text, Altered::InvalidText)
+            }
+            Self::Ascii => replaced(
+                bytes
+                    .iter()
+                    .map(|&byte| {
+                        if byte.is_ascii() {
+                            char::from(byte)
+                        } else {
+                            char::REPLACEMENT_CHARACTER
+                        }
+                    })
+                    .collect(),
+                Altered::UndecodedCharset,
+            ),
+        }
+    }
+}
+
+/// Warns once per table, column and reason of the values a read or a snapshot chunk altered, naming no value.
+pub(crate) fn warn_altered(altered: &AlteredValues) {
+    for column in altered.iter() {
+        tracing::warn!(
+            target: LOG_TARGET,
+            table = %column.table,
+            column = %column.column,
+            count = column.count,
+            "{}",
+            column.reason
+        );
+    }
+}
+
 /// A value decoded from either source, ready for its column's Arrow builder.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Cell {
@@ -118,6 +286,8 @@ pub(crate) enum Cell {
     Micros(i64),
     Text(String),
     Bytes(Vec<u8>),
+    /// the edits of a partial JSON update, until the reader applies them to the before image's document
+    JsonEdits(Vec<JsonEdit>),
 }
 
 impl Cell {
@@ -153,10 +323,7 @@ impl MysqlType {
         let unsigned = column_type.contains("unsigned");
         let int = |bytes| Ok(Self::Int { bytes, unsigned });
         let text = || match charset {
-            Some("utf8mb4" | "utf8mb3" | "utf8" | "ascii") => Ok(Self::Text),
-            Some(other) => Err(UnsupportedType(format!(
-                "{column_type} in character set {other}; cdcx reads utf8mb4, utf8mb3 and ascii"
-            ))),
+            Some(_) => Ok(Self::Text),
             None => Ok(Self::Binary),
         };
         match data_type {
@@ -271,11 +438,12 @@ impl MysqlType {
         }
     }
 
-    /// Decodes one non-null value as `source` encodes it; a value of an unexpected shape is an error naming it.
-    pub(crate) fn decode(&self, value: Value, source: Source) -> Result<Option<Cell>, String> {
+    /// Decodes one value as `source` encodes it; a value of an unexpected shape is an error naming it.
+    pub(crate) fn decode(&self, value: Value, source: Source) -> Result<Decoded, String> {
         let unexpected = |value: &Value| format!("unexpected value {value:?} for a {self:?} column");
+        let invalid_date = || Ok(Decoded::null(Altered::InvalidDate));
         let cell = match (self, value) {
-            (_, Value::NULL) => return Ok(None),
+            (_, Value::NULL) => return Ok(Decoded::value(None)),
             // mysql_common reads a signed 24-bit binlog value without extending its sign
             (
                 Self::Int {
@@ -295,25 +463,31 @@ impl MysqlType {
             (Self::Float, Value::Float(n)) => Cell::Float(n),
             (Self::Double, Value::Double(n)) => Cell::Double(n),
             (Self::Decimal { .. }, Value::Bytes(text)) => Cell::Decimal(into_text(text)?),
-            (Self::Date, Value::Date(year, month, day, ..)) => Cell::Days(days_from_civil(year, month, day)?),
-            (Self::Datetime, Value::Date(year, month, day, hour, minute, second, micros)) => {
-                Cell::Micros(epoch_micros(year, month, day, hour, minute, second, micros)?)
-            }
-            // the binlog writes a timestamp as seconds since the epoch, with the fraction after a dot
-            (Self::Timestamp, Value::Bytes(text)) if source == Source::Binlog => {
-                Cell::Micros(parse_epoch_seconds(&text).ok_or_else(|| unexpected(&Value::Bytes(text)))?)
-            }
+            (Self::Date, Value::Date(year, month, day, ..)) => match days_from_civil(year, month, day) {
+                Some(days) => Cell::Days(days),
+                None => return invalid_date(),
+            },
             // a snapshot reads timestamps in the session's UTC time zone
-            (Self::Timestamp, Value::Date(year, month, day, hour, minute, second, micros)) => {
-                Cell::Micros(epoch_micros(year, month, day, hour, minute, second, micros)?)
+            (Self::Datetime | Self::Timestamp, Value::Date(year, month, day, hour, minute, second, micros)) => {
+                match epoch_micros(year, month, day, hour, minute, second, micros) {
+                    Some(micros) => Cell::Micros(micros),
+                    None => return invalid_date(),
+                }
             }
+            // the binlog writes a timestamp as seconds since the epoch, with the fraction after a dot, and the zero
+            // timestamp as 0: MySQL's timestamps start a second after the epoch, so 0 is no instant
+            (Self::Timestamp, Value::Bytes(text)) if source == Source::Binlog => match parse_epoch_seconds(&text) {
+                Some(0) => return invalid_date(),
+                Some(micros) => Cell::Micros(micros),
+                None => return Err(unexpected(&Value::Bytes(text))),
+            },
             (Self::Time, Value::Time(negative, days, hours, minutes, seconds, micros)) => {
                 let total =
                     ((i64::from(days) * 24 + i64::from(hours)) * 60 + i64::from(minutes)) * 60 + i64::from(seconds);
                 let span = total * MICROS_PER_SECOND + i64::from(micros);
                 Cell::Micros(if negative { -span } else { span })
             }
-            (Self::Text, Value::Bytes(bytes)) => Cell::Text(into_text(bytes)?),
+            (Self::Text, Value::Bytes(bytes)) => return Ok(decode_text(&bytes, Charset::UTF_8)),
             (Self::FixedBinary(width), Value::Bytes(mut bytes)) if source == Source::Binlog => {
                 if bytes.len() < *width {
                     bytes.resize(*width, 0);
@@ -322,31 +496,47 @@ impl MysqlType {
             }
             (Self::Binary | Self::FixedBinary(_) | Self::Bytes, Value::Bytes(bytes)) => Cell::Bytes(bytes),
             (Self::Enum(labels), Value::Int(index)) => Cell::Text(enum_label(labels, index)?),
-            (Self::Enum(_), Value::Bytes(label)) => Cell::Text(into_text(label)?),
+            (Self::Enum(_), Value::Bytes(label)) => return Ok(decode_text(&label, Charset::UTF_8)),
             // the binlog writes a set as a little-endian bit mask of its labels, a query as the labels
             (Self::Set(labels), Value::Bytes(mask)) if source == Source::Binlog => {
                 Cell::Text(set_labels(labels, &mask)?)
             }
-            (Self::Set(_), Value::Bytes(labels)) => Cell::Text(into_text(labels)?),
+            (Self::Set(_), Value::Bytes(labels)) => return Ok(decode_text(&labels, Charset::UTF_8)),
             (Self::Bit, Value::Bytes(bytes)) => Cell::Bytes(bytes),
             (Self::Json, Value::Bytes(text)) => Cell::Text(normalize_json(&text)?),
             (_, value) => return Err(unexpected(&value)),
         };
-        Ok(Some(cell))
+        Ok(Decoded::value(Some(cell)))
     }
 
-    /// Decodes a binlog value: JSON arrives in MySQL's binary form, every other type as a plain value.
-    pub(crate) fn decode_binlog(&self, value: BinlogValue<'_>) -> Result<Option<Cell>, String> {
+    /// Decodes a binlog value: JSON arrives in MySQL's binary form, text in `charset`, every other type as a plain
+    /// value.
+    pub(crate) fn decode_binlog(&self, value: BinlogValue<'_>, charset: Charset) -> Result<Decoded, String> {
         match (self, value) {
+            (Self::Text, BinlogValue::Value(Value::Bytes(bytes))) => Ok(decode_text(&bytes, charset)),
             (Self::Json, BinlogValue::Jsonb(jsonb)) => {
                 let dom = jsonb.parse().map_err(|e| format!("invalid binary JSON: {e}"))?;
-                Ok(Some(Cell::Text(json_from_dom(dom)?.to_string())))
+                Ok(Decoded::value(Some(Cell::Text(json_from_dom(dom)?.to_string()))))
             }
             (_, BinlogValue::Value(value)) => self.decode(value, Source::Binlog),
             (_, BinlogValue::Jsonb(_)) => Err(format!("binary JSON for a {self:?} column")),
-            (_, BinlogValue::JsonDiff(_)) => {
-                Err("a partial JSON update, which `binlog_row_value_options=PARTIAL_JSON` writes".to_owned())
+            (Self::Json, BinlogValue::JsonDiff(diffs)) => {
+                let edits = diffs
+                    .iter()
+                    .map(|diff| {
+                        let value = diff
+                            .value()
+                            .map(|value| {
+                                let dom = value.clone().parse().map_err(|e| format!("invalid binary JSON: {e}"))?;
+                                json_from_dom(dom)
+                            })
+                            .transpose()?;
+                        Ok(JsonEdit::new(diff, value))
+                    })
+                    .collect::<Result<_, String>>()?;
+                Ok(Decoded::value(Some(Cell::JsonEdits(edits))))
             }
+            (_, BinlogValue::JsonDiff(_)) => Err(format!("a partial JSON update for a {self:?} column")),
         }
     }
 }
@@ -425,6 +615,14 @@ fn set_labels(labels: &[String], mask: &[u8]) -> Result<String, String> {
     Ok(chosen.join(","))
 }
 
+fn decode_text(bytes: &[u8], charset: Charset) -> Decoded {
+    let (text, altered) = charset.decode(bytes);
+    Decoded {
+        cell: Some(Cell::Text(text)),
+        altered,
+    }
+}
+
 fn into_text(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("text that is not UTF-8: {e}"))
 }
@@ -445,13 +643,19 @@ fn parse_epoch_seconds(text: &[u8]) -> Option<i64> {
         .checked_add(micros)
 }
 
-/// Days since the Unix epoch of a proleptic Gregorian date; MySQL's zero date and dates with a zero month or day
-/// are no day, so they are an error naming the value.
-fn days_from_civil(year: u16, month: u8, day: u8) -> Result<i32, String> {
-    if !(1..=12).contains(&month) || day == 0 {
-        return Err(format!(
-            "date {year:04}-{month:02}-{day:02}, which MySQL allows outside strict mode and no calendar holds"
-        ));
+/// Days since the Unix epoch of a proleptic Gregorian date; `None` for MySQL's zero date, dates with a zero month
+/// or day, and days past their month's end (`2020-02-31`, which `ALLOW_INVALID_DATES` stores), which are no day.
+fn days_from_civil(year: u16, month: u8, day: u8) -> Option<i32> {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&day) {
+        return None;
     }
     // Howard Hinnant's days_from_civil
     let y = i64::from(year) - i64::from(month <= 2);
@@ -460,13 +664,14 @@ fn days_from_civil(year: u16, month: u8, day: u8) -> Result<i32, String> {
     let m = i64::from(month);
     let day_of_year = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    i32::try_from(era * 146_097 + day_of_era - 719_468).map_err(|_| format!("date {year}-{month}-{day} out of range"))
+    // a u16 year's days fit an i32
+    i32::try_from(era * 146_097 + day_of_era - 719_468).ok()
 }
 
-fn epoch_micros(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8, micros: u32) -> Result<i64, String> {
+fn epoch_micros(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8, micros: u32) -> Option<i64> {
     let days = i64::from(days_from_civil(year, month, day)?);
     let seconds = days * SECONDS_PER_DAY + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
-    Ok(seconds * MICROS_PER_SECOND + i64::from(micros))
+    Some(seconds * MICROS_PER_SECOND + i64::from(micros))
 }
 
 /// JSON text in one form, whichever source it came from: parsed and written back compactly.
@@ -610,8 +815,14 @@ mod tests {
     fn decodes_a_bit_value_as_its_bytes_from_the_binlog_and_a_snapshot() {
         let bits = catalog("bit", "bit(12)");
 
-        let binlog = bits.decode(Value::Bytes(vec![0x0a, 0xbc]), Source::Binlog).unwrap();
-        let snapshot = bits.decode(Value::Bytes(vec![0x0a, 0xbc]), Source::Snapshot).unwrap();
+        let binlog = bits
+            .decode(Value::Bytes(vec![0x0a, 0xbc]), Source::Binlog)
+            .unwrap()
+            .cell;
+        let snapshot = bits
+            .decode(Value::Bytes(vec![0x0a, 0xbc]), Source::Snapshot)
+            .unwrap()
+            .cell;
 
         assert_eq!(binlog, Some(Cell::Bytes(vec![0x0a, 0xbc])));
         assert_eq!(snapshot, binlog);
@@ -645,19 +856,23 @@ mod tests {
         let tags = catalog("set", "set('a','b','c')");
 
         assert_eq!(
-            mood.decode(Value::Int(2), Source::Binlog).unwrap(),
+            mood.decode(Value::Int(2), Source::Binlog).unwrap().cell,
             Some(Cell::Text("busy".into()))
         );
         assert_eq!(
-            mood.decode(Value::Bytes(b"busy".to_vec()), Source::Snapshot).unwrap(),
+            mood.decode(Value::Bytes(b"busy".to_vec()), Source::Snapshot)
+                .unwrap()
+                .cell,
             Some(Cell::Text("busy".into()))
         );
         assert_eq!(
-            tags.decode(Value::Bytes(vec![0b101]), Source::Binlog).unwrap(),
+            tags.decode(Value::Bytes(vec![0b101]), Source::Binlog).unwrap().cell,
             Some(Cell::Text("a,c".into()))
         );
         assert_eq!(
-            tags.decode(Value::Bytes(b"a,c".to_vec()), Source::Snapshot).unwrap(),
+            tags.decode(Value::Bytes(b"a,c".to_vec()), Source::Snapshot)
+                .unwrap()
+                .cell,
             Some(Cell::Text("a,c".into()))
         );
     }
@@ -666,10 +881,12 @@ mod tests {
     fn decodes_timestamps_alike_from_epoch_seconds_and_a_utc_date() {
         let binlog = MysqlType::Timestamp
             .decode(Value::Bytes(b"86400.5".to_vec()), Source::Binlog)
-            .unwrap();
+            .unwrap()
+            .cell;
         let snapshot = MysqlType::Timestamp
             .decode(Value::Date(1970, 1, 2, 0, 0, 0, 500_000), Source::Snapshot)
-            .unwrap();
+            .unwrap()
+            .cell;
 
         assert_eq!(binlog, Some(Cell::Micros(86_400_500_000)));
         assert_eq!(binlog, snapshot);
@@ -679,7 +896,8 @@ mod tests {
     fn decodes_a_time_as_a_signed_span_past_a_day() {
         let span = MysqlType::Time
             .decode(Value::Time(true, 34, 22, 59, 59, 0), Source::Binlog)
-            .unwrap();
+            .unwrap()
+            .cell;
 
         assert_eq!(
             span,
@@ -697,15 +915,15 @@ mod tests {
         let medium = catalog("mediumint", "mediumint");
 
         assert_eq!(
-            medium.decode(Value::Int(0x80_0000), Source::Binlog).unwrap(),
+            medium.decode(Value::Int(0x80_0000), Source::Binlog).unwrap().cell,
             Some(Cell::Int(-8_388_608))
         );
         assert_eq!(
-            medium.decode(Value::Int(0x7F_FFFF), Source::Binlog).unwrap(),
+            medium.decode(Value::Int(0x7F_FFFF), Source::Binlog).unwrap().cell,
             Some(Cell::Int(8_388_607))
         );
         assert_eq!(
-            medium.decode(Value::Int(-8_388_608), Source::Snapshot).unwrap(),
+            medium.decode(Value::Int(-8_388_608), Source::Snapshot).unwrap().cell,
             Some(Cell::Int(-8_388_608))
         );
     }
@@ -715,12 +933,13 @@ mod tests {
         let raw = MysqlType::from_catalog("binary", "binary(3)", None, None, None).unwrap();
 
         assert_eq!(
-            raw.decode(Value::Bytes(vec![0x00, 0xFF]), Source::Binlog).unwrap(),
+            raw.decode(Value::Bytes(vec![0x00, 0xFF]), Source::Binlog).unwrap().cell,
             Some(Cell::Bytes(vec![0x00, 0xFF, 0x00]))
         );
         assert_eq!(
             raw.decode(Value::Bytes(vec![0x00, 0xFF, 0x00]), Source::Snapshot)
-                .unwrap(),
+                .unwrap()
+                .cell,
             Some(Cell::Bytes(vec![0x00, 0xFF, 0x00]))
         );
     }
@@ -730,22 +949,83 @@ mod tests {
         assert_eq!(
             MysqlType::Year
                 .decode(Value::Bytes(b"1900".to_vec()), Source::Binlog)
-                .unwrap(),
+                .unwrap()
+                .cell,
             Some(Cell::Int(0))
         );
         assert_eq!(
-            MysqlType::Year.decode(Value::Int(0), Source::Snapshot).unwrap(),
+            MysqlType::Year.decode(Value::Int(0), Source::Snapshot).unwrap().cell,
             Some(Cell::Int(0))
         );
     }
 
     #[test]
-    fn fails_on_a_zero_date_naming_it() {
-        let err = MysqlType::Date
-            .decode(Value::Date(0, 0, 0, 0, 0, 0, 0), Source::Binlog)
-            .unwrap_err();
+    fn reads_zero_partial_and_invalid_dates_as_null_never_as_a_date() {
+        let invalid_dates = [
+            Value::Date(0, 0, 0, 0, 0, 0, 0),
+            Value::Date(2024, 0, 0, 0, 0, 0, 0),
+            Value::Date(2024, 3, 0, 10, 30, 0, 0),
+            Value::Date(2020, 2, 30, 0, 0, 0, 0),
+            Value::Date(2023, 2, 29, 0, 0, 0, 0),
+            Value::Date(2024, 4, 31, 0, 0, 0, 0),
+        ];
+        let columns = [
+            (MysqlType::Date, Source::Binlog),
+            (MysqlType::Date, Source::Snapshot),
+            (MysqlType::Datetime, Source::Binlog),
+            (MysqlType::Datetime, Source::Snapshot),
+            (MysqlType::Timestamp, Source::Snapshot),
+        ];
+        let zero = Decoded {
+            cell: None,
+            altered: Some(Altered::InvalidDate),
+        };
 
-        assert!(err.contains("0000-00-00"), "{err}");
+        for value in invalid_dates {
+            for (column, source) in &columns {
+                assert_eq!(
+                    column.decode(value.clone(), *source).unwrap(),
+                    zero,
+                    "{column:?} {value:?}"
+                );
+            }
+        }
+        // the binlog writes a zero timestamp as 0 seconds; no timestamp MySQL holds is the epoch itself
+        for text in [&b"0"[..], b"0.000000"] {
+            assert_eq!(
+                MysqlType::Timestamp
+                    .decode(Value::Bytes(text.to_vec()), Source::Binlog)
+                    .unwrap(),
+                zero
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_valid_dates_alike_from_the_binlog_and_a_snapshot() {
+        let day = Value::Date(2024, 2, 29, 0, 0, 0, 0);
+        let moment = Value::Date(2024, 2, 29, 13, 45, 7, 250_000);
+        let micros = (19_782 * SECONDS_PER_DAY + 13 * 3600 + 45 * 60 + 7) * MICROS_PER_SECOND + 250_000;
+
+        for source in [Source::Binlog, Source::Snapshot] {
+            assert_eq!(
+                MysqlType::Date.decode(day.clone(), source).unwrap().cell,
+                Some(Cell::Days(19_782))
+            );
+            assert_eq!(
+                MysqlType::Datetime.decode(moment.clone(), source).unwrap().cell,
+                Some(Cell::Micros(micros))
+            );
+        }
+        assert_eq!(
+            MysqlType::Timestamp
+                .decode(
+                    Value::Bytes(format!("{}.25", micros / MICROS_PER_SECOND).into_bytes()),
+                    Source::Binlog
+                )
+                .unwrap(),
+            MysqlType::Timestamp.decode(moment, Source::Snapshot).unwrap()
+        );
     }
 
     #[test]
@@ -759,17 +1039,95 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_string_in_a_character_set_other_than_utf8() {
-        let err = MysqlType::from_catalog("varchar", "varchar(10)", Some("latin1"), None, None).unwrap_err();
+    fn reads_a_string_in_any_character_set_as_text() {
+        for charset in ["latin1", "sjis", "utf16", "dec8"] {
+            assert_eq!(
+                MysqlType::from_catalog("varchar", "varchar(10)", Some(charset), None, None),
+                Ok(MysqlType::Text),
+                "{charset}"
+            );
+        }
+    }
 
-        assert!(err.0.contains("latin1"), "{err:?}");
+    #[test]
+    fn decodes_binlog_text_from_the_character_set_it_was_written_in() {
+        let cases: [(&str, &[u8], &str); 9] = [
+            ("utf8mb4", "café €".as_bytes(), "café €"),
+            ("latin1", &[0x63, 0x61, 0x66, 0xE9, 0x20, 0x80], "café €"),
+            ("latin2", &[0xB9], "š"),
+            ("cp1251", &[0xC4, 0xE0], "Да"),
+            ("sjis", &[0x93, 0xFA, 0x96, 0x7B], "日本"),
+            ("gbk", &[0xD6, 0xD0], "中"),
+            ("utf16", &[0x00, 0x41, 0x26, 0x3A], "A☺"),
+            ("utf16le", &[0x41, 0x00], "A"),
+            ("utf32", &[0x00, 0x01, 0xF6, 0x00], "😀"),
+        ];
+
+        for (charset, bytes, text) in cases {
+            assert_eq!(
+                MysqlType::Text
+                    .decode_binlog(
+                        BinlogValue::Value(Value::Bytes(bytes.to_vec())),
+                        Charset::from_mysql(charset)
+                    )
+                    .unwrap(),
+                Decoded::value(Some(Cell::Text(text.into()))),
+                "{charset}"
+            );
+        }
+    }
+
+    #[test]
+    fn replaces_invalid_text_and_counts_it_instead_of_failing() {
+        let invalid = Decoded {
+            cell: Some(Cell::Text("a\u{FFFD}b".into())),
+            altered: Some(Altered::InvalidText),
+        };
+
+        assert_eq!(
+            MysqlType::Text
+                .decode_binlog(
+                    BinlogValue::Value(Value::Bytes(vec![b'a', 0xFF, b'b'])),
+                    Charset::from_mysql("utf8mb4")
+                )
+                .unwrap(),
+            invalid
+        );
+        assert_eq!(
+            MysqlType::Text
+                .decode(Value::Bytes(vec![b'a', 0xFF, b'b']), Source::Snapshot)
+                .unwrap(),
+            invalid
+        );
+        assert_eq!(
+            MysqlType::Text
+                .decode_binlog(
+                    BinlogValue::Value(Value::Bytes(vec![b'a', 0xE9, b'b'])),
+                    Charset::from_mysql("dec8")
+                )
+                .unwrap(),
+            Decoded {
+                cell: Some(Cell::Text("a\u{FFFD}b".into())),
+                altered: Some(Altered::UndecodedCharset),
+            }
+        );
+        assert_eq!(
+            MysqlType::Text
+                .decode_binlog(
+                    BinlogValue::Value(Value::Bytes(b"plain".to_vec())),
+                    Charset::from_mysql("dec8")
+                )
+                .unwrap(),
+            Decoded::value(Some(Cell::Text("plain".into())))
+        );
     }
 
     #[test]
     fn writes_json_compactly_whichever_source_it_came_from() {
         let json = MysqlType::Json
             .decode(Value::Bytes(br#"{"a": [1, 2]}"#.to_vec()), Source::Snapshot)
-            .unwrap();
+            .unwrap()
+            .cell;
 
         assert_eq!(json, Some(Cell::Text(r#"{"a":[1,2]}"#.into())));
     }

@@ -33,8 +33,9 @@ The core `Position` trait asks for `PartialOrd`: a start after its stop, or not 
 neither of which holds the other), is an invalid range, and equal positions read nothing.
 
 Before streaming, a read checks the server and fails naming the setting: `log_bin` on, `binlog_format=ROW`,
-`binlog_row_image=FULL` and `binlog_row_value_options` empty (each MySQL's default), and `gtid_mode=ON` for a GTID
-read. It fails when a start GTID set holds a transaction the server never executed (one `gtid_executed` lacks),
+`binlog_row_image=FULL` (each MySQL's default), and `gtid_mode=ON` for a GTID read. A partial JSON update,
+which `binlog_row_value_options=PARTIAL_JSON` writes, is no setting to refuse: the full before image holds the
+document its edits apply to. It fails when a start GTID set holds a transaction the server never executed (one `gtid_executed` lacks),
 naming them: the position comes from another history, such as a primary before a failover to a replica that lagged
 behind it, and MySQL's dump checks only the server's own transactions, so it would stream past the others. A GTID
 range's order is checked after that, so such a start fails naming what it holds, not as out of order with a stop

@@ -393,10 +393,42 @@ async fn holds_no_transaction_between_batches_and_follows_a_table_rebuilt_mid_ch
 }
 
 #[tokio::test]
+async fn reads_zero_and_invalid_dates_as_null_and_keeps_their_rows() {
+    let f = Fixture::new(&[
+        "CREATE TABLE snap_zero (id int PRIMARY KEY, day date, at datetime(3), ts timestamp NULL)",
+        "SET SESSION sql_mode = ''; INSERT INTO snap_zero VALUES \
+         (1, '2024-02-29', '2024-02-29 10:00:00.500', '2024-02-29 10:00:00'), \
+         (2, '0000-00-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00'), \
+         (3, '2024-00-00', '2024-03-00 08:00:00', NULL), \
+         (4, '1999-12-31', '1999-12-31 23:59:59.999', '1999-12-31 23:59:59')",
+        "SET SESSION sql_mode = 'ALLOW_INVALID_DATES'; \
+         INSERT INTO snap_zero VALUES (5, '2020-02-31', '2023-02-29 12:00:00', NULL)",
+    ])
+    .await;
+
+    let batches = f.snapshot("snap_zero", 2).await;
+
+    let read: Vec<String> = batches
+        .iter()
+        .flat_map(|b| rows(b.batch(), &["id", "day", "at", "ts"]))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "id=1 day=2024-02-29 at=2024-02-29T10:00:00.500 ts=2024-02-29T10:00:00",
+            "id=2 day=NULL at=NULL ts=NULL",
+            "id=3 day=NULL at=NULL ts=NULL",
+            "id=4 day=1999-12-31 at=1999-12-31T23:59:59.999 ts=1999-12-31T23:59:59",
+            "id=5 day=NULL at=NULL ts=NULL",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
     let f = Fixture::new(&[
-        "CREATE TABLE snap_broken (id int PRIMARY KEY, day date)",
-        "SET SESSION sql_mode = ''; INSERT INTO snap_broken VALUES (1, '0000-00-00')",
+        "CREATE TABLE snap_broken (id int PRIMARY KEY)",
+        "INSERT INTO snap_broken VALUES (1)",
     ])
     .await;
     let [chunk] = f.plan("snap_broken", 1000).await.try_into().unwrap();
@@ -407,11 +439,12 @@ async fn stays_failed_after_an_error_instead_of_ending_cleanly() {
         batch_bytes: MAX_BATCH_BYTES,
     };
     let mut snapshot = MysqlSnapshot::start(&f.connection, options).await.unwrap();
+    f.execute("DROP TABLE snap_broken").await;
 
     let first = snapshot.next_batch().await.unwrap_err().to_string();
     let second = snapshot.next_batch().await.unwrap_err().to_string();
 
-    assert!(first.contains("day") && first.contains("0000-00-00"), "{first}");
+    assert!(first.contains("snap_broken"), "{first}");
     assert!(second.contains("failed"), "{second}");
 }
 

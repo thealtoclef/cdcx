@@ -27,6 +27,71 @@ async fn reads_inserts_updates_and_deletes_between_two_file_positions() {
 }
 
 #[tokio::test]
+async fn reads_zero_dates_in_changes_as_null_without_ending_the_read() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, day date, at datetime, ts timestamp NULL)"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute(
+        "SET SESSION sql_mode = ''; INSERT INTO items VALUES \
+         (1, '0000-00-00', '0000-00-00 00:00:00', '0000-00-00 00:00:00'), \
+         (2, '2024-05-00', '2024-00-00 10:00:00', '2024-05-01 10:00:00'); \
+         UPDATE items SET day = '2024-05-01' WHERE id = 1; \
+         DELETE FROM items WHERE id = 2; \
+         SET SESSION sql_mode = 'ALLOW_INVALID_DATES'; \
+         INSERT INTO items VALUES (3, '2021-04-31', '2021-02-29 08:00:00', NULL)",
+    )
+    .await;
+    let stop = f.position(PositionKind::File).await;
+
+    let (batches, _) = f.read_all(f.options(&["items"], start, stop)).await;
+
+    assert_eq!(
+        all(&batches, &["_cdc_op", "id", "day", "at", "ts"]),
+        [
+            "_cdc_op=insert id=1 day=NULL at=NULL ts=NULL",
+            "_cdc_op=insert id=2 day=NULL at=NULL ts=2024-05-01T10:00:00",
+            "_cdc_op=update id=1 day=2024-05-01 at=NULL ts=NULL",
+            "_cdc_op=delete id=2 day=NULL at=NULL ts=2024-05-01T10:00:00",
+            "_cdc_op=insert id=3 day=NULL at=NULL ts=NULL",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rebuilds_partial_json_updates_from_the_document_before_them() {
+    let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, doc json, note varchar(10))"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute(
+        r#"INSERT INTO items VALUES (1, '{"a": 1, "list": [1, 2, 3], "nested": {"k": "x"}, "gone": true}', 'n')"#,
+    )
+    .await;
+    f.execute(
+        "SET SESSION binlog_row_value_options = 'PARTIAL_JSON'; \
+         UPDATE items SET doc = JSON_REPLACE(doc, '$.a', 'abc', '$.nested.k', 'y') WHERE id = 1; \
+         UPDATE items SET doc = JSON_REMOVE(doc, '$.list[1]', '$.gone'), note = 'm' WHERE id = 1; \
+         UPDATE items SET doc = JSON_SET(doc, '$.added', 2, '$.list[5]', 9) WHERE id = 1",
+    )
+    .await;
+    let stop = f.position(PositionKind::File).await;
+
+    let (batches, _) = f.read_all(f.options(&["items"], start, stop)).await;
+    let snapshot = f.snapshot("items", 10).await;
+
+    let changes = all(&batches, &["_cdc_op", "doc", "note"]);
+    assert_eq!(
+        changes[1..],
+        [
+            r#"_cdc_op=update doc={"a":"abc","gone":true,"list":[1,2,3],"nested":{"k":"y"}} note=n"#,
+            r#"_cdc_op=update doc={"a":"abc","list":[1,3],"nested":{"k":"y"}} note=m"#,
+            r#"_cdc_op=update doc={"a":"abc","added":2,"list":[1,3,9],"nested":{"k":"y"}} note=m"#,
+        ]
+    );
+    assert_eq!(
+        crate::fixture::rows(snapshot[0].batch(), &["doc"]),
+        [r#"doc={"a":"abc","added":2,"list":[1,3,9],"nested":{"k":"y"}}"#]
+    );
+}
+
+#[tokio::test]
 async fn reads_a_key_change_as_a_delete_then_an_update() {
     let f = Fixture::new(&["CREATE TABLE items (id int PRIMARY KEY, label varchar(20))"]).await;
     f.execute("INSERT INTO items VALUES (1, 'one')").await;
