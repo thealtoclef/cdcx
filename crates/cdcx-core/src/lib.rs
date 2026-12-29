@@ -5,7 +5,8 @@
 //! - [`types`]: the Arrow type of every column, with Arrow's canonical extension types, and the decoding of the
 //!   text forms engines share.
 //! - [`batch`]: batch size limits, [`BatchStream`], which every read and snapshot implements, [`Failure`],
-//!   which keeps a failed read failed, and [`ReadTally`], which counts what a read yielded for its log.
+//!   which keeps a failed read failed, [`ReadTally`], which counts what a read yielded for its log, and
+//!   [`AlteredValues`], which counts the values a read could not keep as written, for one warning each.
 //! - [`relations`]: the tables a change stream announced, matched to the requested ones by the engine's table id.
 //! - [`snapshot`]: row identity range snapshots; a source answers three queries and the planning is shared.
 
@@ -17,7 +18,7 @@ pub mod relations;
 pub mod snapshot;
 pub mod types;
 
-pub use batch::{BatchSize, BatchStream, Failure, MAX_BATCH_BYTES, ReadTally};
+pub use batch::{AlteredColumn, AlteredValues, BatchSize, BatchStream, Failure, MAX_BATCH_BYTES, ReadTally};
 pub use change::{
     COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumns, ChangeColumnsBuilder, IDENTITY_METADATA, OPERATION_COLUMN,
     Operation, POSITION_COLUMN, RESERVED_COLUMN_PREFIX, TableRef, UNAVAILABLE_COLUMN, identity_columns,

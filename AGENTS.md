@@ -39,6 +39,13 @@
 - **Fail loudly**: an unknown type, an unparseable DDL statement or a gap in the stream is an error naming what and
   where, never a silent skip or a guessed value. The exception is a source whose types can be added at runtime,
   such as Postgres through its extensions: it reads an unmapped type as its text output tagged `arrow.opaque`.
+- **Never fail on the source's data**: the rows are not ours to fix, and the caller often cannot change them, so a
+  value the target type cannot hold (a MySQL zero date, text not valid in its character set) never fails a read.
+  A value with a meaning keeps it as closely as Arrow holds it; one with none is NULL; never an invented value.
+  The read keeps the row and warns once per table, column and reason with a count. Failing stays for what breaks
+  the stream's meaning (a gap, an unparseable DDL, a lost row identity), where reading on would corrupt the
+  destination. A remedy in docs or messages is the caller's own action (a new snapshot, a merge, a retry), never
+  a change to the source's data, schema or settings.
 - **Deterministic**: the same stream between the same positions yields the same batches.
 - **Generic**: never name an adopting organisation, its repos or its code anywhere in the project.
 

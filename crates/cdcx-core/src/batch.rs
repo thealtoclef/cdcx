@@ -109,6 +109,33 @@ mod tests {
         assert!(!failure.record(&Ok::<(), ()>(())));
         assert_eq!(failure.check(|| "failed"), Err("failed"));
     }
+
+    #[test]
+    fn counts_altered_values_once_per_table_column_and_reason() {
+        let mut altered = AlteredValues::default();
+
+        altered.count(&"shop.orders", "due", "zero date");
+        altered.count(&"shop.orders", "due", "zero date");
+        altered.count(&"shop.orders", "note", "invalid text");
+
+        assert_eq!(
+            altered.iter().collect::<Vec<_>>(),
+            vec![
+                AlteredColumn {
+                    table: "shop.orders",
+                    column: "due",
+                    reason: "zero date",
+                    count: 2
+                },
+                AlteredColumn {
+                    table: "shop.orders",
+                    column: "note",
+                    reason: "invalid text",
+                    count: 1
+                },
+            ]
+        );
+    }
 }
 
 /// What a read or a snapshot chunk yielded, counted as its batches are taken, for the summary its engine logs when
@@ -155,4 +182,43 @@ impl ReadTally {
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
+}
+
+/// Values a read could not keep as the source wrote them, such as a MySQL zero date that no calendar holds,
+/// counted per table, column and reason, so the read warns once for each when it ends, never once per row. The
+/// source's data is not cdcx's to fix, so such a value never fails a read.
+#[derive(Debug, Default)]
+pub struct AlteredValues {
+    counts: std::collections::BTreeMap<(String, String, &'static str), u64>,
+}
+
+impl AlteredValues {
+    /// Counts one value of `column` of `table` read other than as written, for `reason`.
+    pub fn count(&mut self, table: &impl std::fmt::Display, column: &str, reason: &'static str) {
+        *self
+            .counts
+            .entry((table.to_string(), column.to_owned(), reason))
+            .or_default() += 1;
+    }
+
+    /// Each table, column and reason counted, with its count, in that order.
+    pub fn iter(&self) -> impl Iterator<Item = AlteredColumn<'_>> {
+        self.counts
+            .iter()
+            .map(|((table, column, reason), &count)| AlteredColumn {
+                table,
+                column,
+                reason,
+                count,
+            })
+    }
+}
+
+/// The values of one column a read altered for one reason.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AlteredColumn<'a> {
+    pub table: &'a str,
+    pub column: &'a str,
+    pub reason: &'static str,
+    pub count: u64,
 }
