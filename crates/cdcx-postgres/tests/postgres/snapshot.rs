@@ -3,12 +3,12 @@ use std::time::Duration;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt64Type};
 use cdcx_core::{
-    BatchStream, MAX_BATCH_BYTES, OPERATION_COLUMN, POSITION_COLUMN, SnapshotChunk, SnapshotPartition,
+    BatchStream, ChunkSplit, MAX_BATCH_BYTES, OPERATION_COLUMN, POSITION_COLUMN, SnapshotChunk, SnapshotPartition,
     SnapshotPlanOptions, SnapshotTimeouts, TableRef,
 };
 use cdcx_postgres::{PlanOptions, PostgresSnapshot, SnapshotOptions, plan_snapshot};
 
-use crate::fixture::{Fixture, rows};
+use crate::fixture::{Fixture, identity, rows};
 
 #[tokio::test]
 async fn a_blocked_plan_uses_postgres_statement_timeout_and_can_be_restarted() {
@@ -269,22 +269,90 @@ async fn rejects_a_zero_chunk_size() {
 }
 
 #[tokio::test]
-async fn fails_to_plan_a_table_without_a_primary_key() {
-    let f = Fixture::new("keyless", &["CREATE TABLE keyless (id int)"]).await;
-    let options = PlanOptions {
-        plan: SnapshotPlanOptions {
-            table: TableRef::new("public", "keyless"),
-            chunk_rows: 1000,
-        },
+async fn reads_every_row_once_across_page_range_chunks_of_a_table_without_a_primary_key() {
+    let f = Fixture::new(
+        "heap",
+        &[
+            "CREATE TABLE heap (id int, body text)",
+            "INSERT INTO heap SELECT i, repeat('x', 100) FROM generate_series(1, 5000) i",
+            "INSERT INTO heap VALUES (1, 'again')",
+        ],
+    )
+    .await;
+
+    let chunks = f.plan("heap", 500).await;
+    // rows on pages added after planning land in the open last chunk
+    f.execute("INSERT INTO heap SELECT i, 'late' FROM generate_series(5001, 6000) i")
+        .await;
+    let mut batches = Vec::new();
+    for chunk in chunks.iter().rev().cloned() {
+        batches.extend(f.read_chunk(chunk, 100, MAX_BATCH_BYTES).await);
+    }
+
+    assert!(chunks.len() >= 5, "{chunks:?}");
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.key.is_empty() && matches!(chunk.split, ChunkSplit::Pages { .. }))
+    );
+    assert_eq!(chunks[0].start, None);
+    assert_eq!(chunks.last().unwrap().end, None);
+    assert_eq!(ids(&batches), [1].into_iter().chain(1..=6000).collect::<Vec<_>>());
+    assert!(batches.iter().all(|batch| batch.batch().num_rows() <= 100));
+    assert!(batches.iter().all(|batch| identity(batch.batch()).is_empty()));
+}
+
+#[tokio::test]
+async fn reads_each_leaf_of_a_partitioned_table_without_a_primary_key_by_its_pages() {
+    let f = Fixture::new(
+        "heap_parts",
+        &[
+            "CREATE TABLE heap_parts (id int, region text) PARTITION BY LIST (region)",
+            "CREATE TABLE heap_parts_eu PARTITION OF heap_parts FOR VALUES IN ('eu')",
+            "CREATE TABLE heap_parts_us PARTITION OF heap_parts FOR VALUES IN ('us')",
+            "INSERT INTO heap_parts SELECT i, CASE WHEN i % 2 = 0 THEN 'eu' ELSE 'us' END \
+             FROM generate_series(1, 2000) i",
+        ],
+    )
+    .await;
+
+    let chunks = f.plan("heap_parts", 300).await;
+    let mut batches = Vec::new();
+    for chunk in chunks.clone() {
+        batches.extend(f.read_chunk(chunk, 1000, MAX_BATCH_BYTES).await);
+    }
+
+    assert_eq!(cdcx_core::count_partitions(&chunks), 2);
+    assert!(chunks.len() > 2, "{chunks:?}");
+    assert_eq!(ids(&batches), (1..=2000).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn fails_to_read_a_page_range_chunk_once_the_table_was_rewritten() {
+    let f = Fixture::new(
+        "rewritten",
+        &["CREATE TABLE rewritten (id int)", "INSERT INTO rewritten VALUES (1)"],
+    )
+    .await;
+    let [chunk] = f.plan("rewritten", 1000).await.try_into().unwrap();
+    f.execute("VACUUM FULL rewritten").await;
+
+    let options = SnapshotOptions {
+        chunk,
         position: f.position().await,
         position_wait: Duration::ZERO,
         timeouts: SnapshotTimeouts::default(),
+        batch_rows: 10,
+        batch_bytes: MAX_BATCH_BYTES,
     };
-
-    let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
+    let err = PostgresSnapshot::start(&f.connection, options)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
 
     assert!(
-        err.contains("public.keyless") && err.contains("no primary key"),
+        err.contains("public.rewritten") && err.contains("pages of storage"),
         "{err}"
     );
 }
@@ -638,6 +706,7 @@ fn serializes_a_chunk_as_a_plain_value() {
         key_types: vec!["integer".to_owned(), "text".to_owned()],
         start: Some(vec![Some("4".to_owned()), Some("eu".to_owned())]),
         end: None,
+        split: ChunkSplit::Identity,
     };
 
     let json = serde_json::to_string(&chunk).unwrap();

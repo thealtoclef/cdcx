@@ -11,6 +11,7 @@ import cdcx
 import pyarrow as pa
 import pytest
 from cdcx import postgres
+from cdcx._types import ChunkSplit
 from conftest import Postgres, assert_parallel_chunks_equal_one_serial_read
 
 
@@ -22,6 +23,9 @@ def make_source(*, pg: Postgres, name: str) -> None:
         f" CREATE PUBLICATION pub_{name} FOR TABLE {name};"
     )
     pg.sql(f"SELECT pg_create_logical_replication_slot('slot_{name}', 'pgoutput')")
+
+
+IDENTITY_SPLIT: ChunkSplit = {"kind": "identity", "index": None, "storage": None}
 
 
 def reached(pg: Postgres) -> dict[str, Any]:
@@ -116,20 +120,18 @@ def test_discovers_only_published_tables_and_reports_table_blockers(pg: Postgres
     tables = dict(postgres.discover_tables(connection=pg.connection, publication="discover'pub"))
 
     assert {table for table, reason in tables.items() if reason is None} == {
+        (schema, "conflict"),
         (schema, "indexed"),
+        (schema, "keyless"),
         (schema, "partitioned"),
         (schema, "plain"),
         ("public", "discovery_public"),
     }
     assert {table for table, reason in tables.items() if reason is not None} == {
-        (schema, "conflict"),
         (schema, "filtered"),
-        (schema, "keyless"),
         (schema, "partial"),
     }
-    assert "discovery_conflicting_key" in (tables[schema, "conflict"] or "")
     assert "filters rows" in (tables[schema, "filtered"] or "")
-    assert "primary key" in (tables[schema, "keyless"] or "")
     assert "lists columns" in (tables[schema, "partial"] or "")
     assert pg.sql("SELECT count(*) FROM pg_replication_slots") == slots
 
@@ -369,6 +371,7 @@ def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgr
             "key_types": ["integer"],
             "start": None,
             "end": ["501"],
+            "split": IDENTITY_SPLIT,
         },
         {
             "table": ("public", "py_chunks"),
@@ -377,6 +380,7 @@ def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgr
             "key_types": ["integer"],
             "start": ["501"],
             "end": ["1001"],
+            "split": IDENTITY_SPLIT,
         },
         {
             "table": ("public", "py_chunks"),
@@ -385,6 +389,7 @@ def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgr
             "key_types": ["integer"],
             "start": ["1001"],
             "end": ["1501"],
+            "split": IDENTITY_SPLIT,
         },
         {
             "table": ("public", "py_chunks"),
@@ -393,6 +398,7 @@ def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgr
             "key_types": ["integer"],
             "start": ["1501"],
             "end": None,
+            "split": IDENTITY_SPLIT,
         },
     ]
     ids = [
@@ -402,6 +408,27 @@ def test_plans_a_snapshot_as_primary_key_range_chunks_of_plain_values(pg: Postgr
         for i in batch.column("id").to_pylist()
     ]
     assert sorted(ids) == list(range(1, 2001))
+
+
+def test_snapshots_a_table_without_a_primary_key_through_json_stored_page_range_chunks(pg: Postgres) -> None:
+    pg.sql(
+        "DROP TABLE IF EXISTS py_heap; CREATE TABLE py_heap (id int, body text);"
+        " INSERT INTO py_heap SELECT i, repeat('x', 200) FROM generate_series(1, 3000) i"
+    )
+
+    start = reached(pg)
+    chunks = postgres.plan_snapshot(connection=pg.connection, **start, table=("public", "py_heap"), chunk_rows=500)
+    stored = [json.loads(json.dumps(chunk)) for chunk in chunks]
+    ids = [
+        i
+        for chunk in stored
+        for batch in postgres.snapshot(connection=pg.connection, **start, chunk=chunk)
+        for i in batch.column("id").to_pylist()
+    ]
+
+    assert len(chunks) > 1
+    assert {chunk["split"]["kind"] for chunk in chunks} == {"pages"}
+    assert sorted(ids) == list(range(1, 3001))
 
 
 def test_snapshot_reads_composites_as_tagged_row_literals_and_money_as_minor_units(pg: Postgres) -> None:

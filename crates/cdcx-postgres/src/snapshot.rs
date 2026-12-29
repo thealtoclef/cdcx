@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,9 +12,10 @@ use super::session::{
 };
 use super::table::{Relation, TableBuffer};
 use cdcx_core::{
-    AlteredValues, BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, Page,
-    ReadTally, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts, TableRef,
-    check_chunk_key, check_chunk_partition, require_key_values, size_next_page,
+    AlteredValues, BatchSize, BatchStream, ChangeBatch, ChunkSplit, Error as CoreError, Failure, KeyColumn, Operation,
+    Page, PageCount, ReadTally, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource,
+    SnapshotTimeouts, SplitBasis, TableRef, check_chunk_partition, check_chunk_split, require_key_values,
+    require_page_bound, size_next_page,
 };
 
 use crate::types::warn_altered;
@@ -23,6 +25,11 @@ use crate::{Error, LOG_TARGET, Lsn, Result};
 const SNAPSHOT_POSITION: u64 = 0;
 /// The page transaction's start time, in microseconds since the Unix epoch.
 const SNAPSHOT_TIME_QUERY: &str = "SELECT (EXTRACT(EPOCH FROM now()) * 1000000)::int8::text";
+/// Pages at the start of a table whose rows planning counts, to size chunks of pages: a bounded read of 256 KiB at
+/// the default block size.
+const SAMPLED_PAGES: u64 = 32;
+/// The most pages one statement of a chunk of pages reads, however sparse they are.
+const MAX_STEP_PAGES: u64 = 1 << 16;
 
 /// A table's snapshot to plan.
 #[derive(Debug, Clone)]
@@ -55,12 +62,13 @@ pub struct SnapshotOptions {
     pub batch_bytes: usize,
 }
 
-/// A table as a snapshot reads it: how to name it in a query and its row identity's columns and types.
+/// A table as a snapshot reads it: how to name it in a query and how it splits, by its row identity's columns and
+/// types, or, without one, by its pages.
 struct KeyedTable {
     /// the table's OID, which tells it from a table created again under its name
     oid: String,
     from: String,
-    key: Vec<KeyColumn>,
+    split: SplitBasis,
 }
 
 /// Leaf partitions of a table, as qualified names already quoted where needed (`quote_ident`), with their bounds: the tables that hold
@@ -141,7 +149,8 @@ async fn read_chunk_leaf(
 /// through the key's index one chunk at a time, so each planning query reads at most `chunk_rows` index entries.
 /// A partitioned table is split along its leaf partitions, each chunk reading one leaf. The first chunk of the
 /// table, or of each leaf, is open at its start and the last at its end, so rows with keys added after planning
-/// are still read.
+/// are still read. A table without a row identity is split by ranges of its pages, sized by the rows on its first
+/// pages; its last chunk is open at its end, so pages added after planning are still read.
 ///
 /// The server is the primary without synchronous replication, or a hot standby that has replayed up to `position`.
 pub async fn plan_snapshot(connection: &str, options: &PlanOptions) -> Result<Vec<SnapshotChunk>> {
@@ -235,8 +244,8 @@ struct KeyRanges<'a> {
 impl SnapshotSource for KeyRanges<'_> {
     type Error = Error;
 
-    async fn read_key(&mut self, _: &TableRef) -> Result<Vec<KeyColumn>> {
-        Ok(self.table.key.clone())
+    async fn read_split(&mut self, _: &TableRef) -> Result<SplitBasis> {
+        Ok(self.table.split.clone())
     }
 
     async fn read_partitions(&mut self, table: &TableRef) -> Result<Vec<SnapshotPartition>> {
@@ -251,6 +260,7 @@ impl SnapshotSource for KeyRanges<'_> {
         key: &[KeyColumn],
         start: Option<&[Option<String>]>,
         rows: u64,
+        _: bool,
     ) -> Result<Option<Vec<Option<String>>>> {
         let names: Vec<String> = key.iter().map(|column| column.name.clone()).collect();
         let start = require_key_values(table, &names, start)?;
@@ -283,13 +293,67 @@ impl SnapshotSource for KeyRanges<'_> {
             })
             .transpose()
     }
+
+    async fn read_pages(&mut self, table: &TableRef, partition: Option<&str>) -> Result<PageCount> {
+        let (oid, from) = match partition {
+            Some(partition) => {
+                let leaf = self
+                    .leaves
+                    .iter()
+                    .find(|leaf| leaf.partition.name == partition)
+                    .ok_or_else(|| partition_missing(table, partition))?;
+                (leaf.oid.clone(), self.table.on_leaf(leaf).from)
+            }
+            None => (self.table.oid.clone(), self.table.from.clone()),
+        };
+        let pages = read_page_count(self.client, &oid).await?;
+        // a TID range scan reads only the sampled pages
+        let query = format!("SELECT count(*)::text FROM {from} WHERE ctid < '({SAMPLED_PAGES},0)'::tid");
+        let sampled_rows = parse_number(&query, &query_value(self.client, &query).await?)?;
+        Ok(PageCount {
+            pages,
+            sampled_pages: pages.min(SAMPLED_PAGES),
+            sampled_rows,
+        })
+    }
+}
+
+/// The pages a table or leaf holds now, by the size of its main fork.
+async fn read_page_count(client: &Client, oid: &str) -> Result<u64> {
+    let query = format!(
+        "SELECT (pg_relation_size({}::oid::regclass) / current_setting('block_size')::int8)::text",
+        quote_literal(oid)
+    );
+    parse_number(&query, &query_value(client, &query).await?)
+}
+
+fn parse_number(query: &str, text: &str) -> Result<u64> {
+    text.parse().map_err(|e| {
+        Error::Core(CoreError::UnexpectedResult {
+            query: query.to_owned(),
+            message: format!("{text}: {e}"),
+        })
+    })
+}
+
+/// The storage of a table's rows: the file of each leaf of a partitioned table, in OID order, or of the table. A
+/// rewrite (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`, a column type change) moves the rows to a new file, on other
+/// pages than a plan of the old one named.
+async fn read_storage(client: &Client, oid: &str) -> Result<String> {
+    // the partition tree of a table that is not partitioned is empty
+    let oid = quote_literal(oid);
+    let query = format!(
+        "SELECT coalesce((SELECT string_agg(coalesce(pg_relation_filenode(t.relid)::text, '-'), ',' ORDER BY t.relid) \
+         FROM pg_partition_tree({oid}::oid) t WHERE t.isleaf), pg_relation_filenode({oid}::oid)::text, '')"
+    );
+    query_value(client, &query).await
 }
 
 /// The key `chunk_rows` rows after `start` in key order, which ends the chunk that begins at `start`.
 fn build_next_bound_query(table: &KeyedTable, start: Option<&[String]>, chunk_rows: u64) -> String {
-    let order: Vec<String> = table.key.iter().map(|column| quote_identifier(&column.name)).collect();
-    let as_text = table
-        .key
+    let key = table.split.key();
+    let order: Vec<String> = key.iter().map(|column| quote_identifier(&column.name)).collect();
+    let as_text = key
         .iter()
         .enumerate()
         // an output named like the key column would make ORDER BY sort by its text
@@ -299,7 +363,7 @@ fn build_next_bound_query(table: &KeyedTable, start: Option<&[String]>, chunk_ro
     format!(
         "SELECT {as_text} FROM {}{} ORDER BY {} OFFSET {chunk_rows} LIMIT 1",
         table.from,
-        build_key_filter(&table.key, start, None),
+        build_key_filter(key, start, None),
         order.join(", "),
     )
 }
@@ -329,12 +393,26 @@ fn build_page_copy(
         Some(after) => Some((after, ">")),
         None => start.map(|start| (start, ">=")),
     };
-    let order: Vec<String> = table.key.iter().map(|column| quote_identifier(&column.name)).collect();
+    let key = table.split.key();
+    let order: Vec<String> = key.iter().map(|column| quote_identifier(&column.name)).collect();
     format!(
         "COPY (SELECT {select_list} FROM {}{} ORDER BY {} LIMIT {limit}) TO STDOUT",
         table.from,
-        build_range_filter(&table.key, lower, end),
+        build_range_filter(key, lower, end),
         order.join(", "),
+    )
+}
+
+/// The `COPY` of the rows on pages `from` to before `to`, which a TID range scan reads without touching any other.
+fn build_pages_copy(table: &KeyedTable, columns: &[(String, u32, i32)], from: u64, to: u64) -> String {
+    let select_list = columns
+        .iter()
+        .map(|(name, _, _)| quote_identifier(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "COPY (SELECT {select_list} FROM {} WHERE ctid >= '({from},0)'::tid AND ctid < '({to},0)'::tid) TO STDOUT",
+        table.from
     )
 }
 
@@ -365,7 +443,8 @@ fn build_key_values(key: &[KeyColumn], values: &[String]) -> String {
     format!("({})", values.join(", "))
 }
 
-/// The table's relation kind and row identity; a snapshot reads tables and partitioned tables that have one.
+/// The table's relation kind and how it splits: by its row identity, or by the pages of its storage; a snapshot
+/// reads tables and partitioned tables.
 async fn read_keyed_table(client: &Client, table: &TableRef) -> Result<KeyedTable> {
     let qualified = quote_table_name(table);
     let query = format!(
@@ -390,12 +469,18 @@ async fn read_keyed_table(client: &Client, table: &TableRef) -> Result<KeyedTabl
             });
         }
     };
-    let key: Vec<KeyColumn> = read_identity(client, table, &CatalogRelation::Named(table))
+    let key: Vec<KeyColumn> = read_identity(client, &CatalogRelation::Named(table))
         .await?
         .into_iter()
         .map(|(name, sql_type)| KeyColumn { name, sql_type })
         .collect();
-    Ok(KeyedTable { oid, from, key })
+    let split = match key.is_empty() {
+        false => SplitBasis::Identity(key),
+        true => SplitBasis::Pages {
+            storage: read_storage(client, &oid).await?,
+        },
+    };
+    Ok(KeyedTable { oid, from, split })
 }
 
 impl KeyedTable {
@@ -405,7 +490,7 @@ impl KeyedTable {
         Self {
             oid: self.oid.clone(),
             from: format!("ONLY {}", leaf.partition.name),
-            key: self.key.clone(),
+            split: self.split.clone(),
         }
     }
 }
@@ -421,7 +506,10 @@ fn unexpected(query: &str) -> Error {
 ///
 /// Each batch is one short read-only transaction over the next page of the chunk's key range, read in full before
 /// the batch is returned, so nothing is held between batches: no transaction, no snapshot, no lock. Each batch is a
-/// consistent read of its own rows at its own time, and a definition changed between batches is read anew.
+/// consistent read of its own rows at its own time, and a definition changed between batches is read anew. A chunk
+/// of pages is read the same way, a range of pages at a time, sized to about one batch's rows by the ranges read
+/// before; a row an update moves to another page while the chunk is read can be read twice or not at all, and its
+/// change is in the stream either way.
 pub struct PostgresSnapshot {
     client: Option<Client>,
     connection: Option<JoinHandle<()>>,
@@ -437,6 +525,10 @@ pub struct PostgresSnapshot {
     end: Option<Vec<String>>,
     /// key of the last row read; the next page starts after it
     after: Option<Vec<String>>,
+    /// a chunk of pages: the next page to read, the page it stops before and the pages its next statement reads
+    pages: Option<PageCursor>,
+    /// batches of the last range of pages read, which can hold more rows than one batch
+    queued: VecDeque<ChangeBatch<()>>,
     /// rows the next page asks for: `batch_rows`, or fewer after a page whose values reached `batch_bytes`
     page_rows: usize,
     batch_rows: usize,
@@ -449,9 +541,17 @@ pub struct PostgresSnapshot {
     altered: AlteredValues,
 }
 
+/// Where a chunk of pages is read to.
+struct PageCursor {
+    next: u64,
+    stop: u64,
+    step: u64,
+}
+
 impl PostgresSnapshot {
-    /// Waits for the server to reach the position changes are read from, checks that the table still has the
-    /// chunk's row identity, then reads nothing until the first batch.
+    /// Waits for the server to reach the position changes are read from, checks that the table still splits as the
+    /// chunk was planned, then reads nothing until the first batch. The last chunk of pages stops at the pages the
+    /// table has when it starts: a row written later is a change after the position.
     pub async fn start(connection: &str, options: SnapshotOptions) -> Result<Self> {
         BatchSize {
             rows: options.batch_rows,
@@ -459,13 +559,27 @@ impl PostgresSnapshot {
         }
         .check()?;
         let chunk = &options.chunk;
-        let start = require_key_values(&chunk.table, &chunk.key, chunk.start.as_deref())?;
-        let end = require_key_values(&chunk.table, &chunk.key, chunk.end.as_deref())?;
+        let paged = matches!(chunk.split, ChunkSplit::Pages { .. });
+        let (start, end, page_bounds) = match paged {
+            false => (
+                require_key_values(&chunk.table, &chunk.key, chunk.start.as_deref())?,
+                require_key_values(&chunk.table, &chunk.key, chunk.end.as_deref())?,
+                None,
+            ),
+            true => (
+                None,
+                None,
+                Some((
+                    require_page_bound(&chunk.table, chunk.start.as_deref())?,
+                    require_page_bound(&chunk.table, chunk.end.as_deref())?,
+                )),
+            ),
+        };
         let (client, task) =
             snapshot_session(connection, options.position, options.position_wait, options.timeouts).await?;
         let checked = async {
             let table = read_keyed_table(&client, &options.chunk.table).await?;
-            check_chunk_key(&options.chunk, &table.key)?;
+            check_chunk_split(&options.chunk, &table.split)?;
             let leaf_oid = match &options.chunk.partition {
                 Some(partition) => Some(
                     read_chunk_leaf(&client, &options.chunk, partition, &table.oid)
@@ -474,10 +588,21 @@ impl PostgresSnapshot {
                 ),
                 None => None,
             };
-            Ok::<_, Error>((table.oid, leaf_oid))
+            let pages = match page_bounds {
+                Some((start, end)) => Some(PageCursor {
+                    next: start.unwrap_or(0),
+                    stop: match end {
+                        Some(end) => end,
+                        None => read_page_count(&client, leaf_oid.as_ref().unwrap_or(&table.oid)).await?,
+                    },
+                    step: 1,
+                }),
+                None => None,
+            };
+            Ok::<_, Error>((table.oid, leaf_oid, pages))
         }
         .await;
-        let (oid, leaf_oid) = match checked {
+        let (oid, leaf_oid, pages) = match checked {
             Ok(checked) => checked,
             Err(err) => {
                 disconnect(client, task).await;
@@ -501,6 +626,8 @@ impl PostgresSnapshot {
             start,
             end,
             after: None,
+            pages,
+            queued: VecDeque::new(),
             page_rows: options.batch_rows,
             batch_rows: options.batch_rows,
             batch_bytes: options.batch_bytes,
@@ -512,6 +639,9 @@ impl PostgresSnapshot {
     }
 
     async fn read_next_batch(&mut self) -> Result<Option<ChangeBatch<()>>> {
+        if self.pages.is_some() {
+            return self.read_pages_batch().await;
+        }
         let Some(client) = self.client.take() else {
             return Ok(None);
         };
@@ -573,7 +703,7 @@ impl PostgresSnapshot {
                 table: self.chunk.table.to_string(),
             });
         }
-        check_chunk_key(&self.chunk, &table.key)?;
+        check_chunk_split(&self.chunk, &table.split)?;
         let table = match &self.chunk.partition {
             Some(partition) => {
                 let leaf = read_chunk_leaf(client, &self.chunk, partition, &table.oid).await?;
@@ -597,23 +727,7 @@ impl PostgresSnapshot {
     /// that committed between the two fails the page, as its rows may not match the columns it was decoded with.
     async fn read_page(&mut self, client: &Client) -> Result<Option<(TableBuffer, bool)>> {
         let (table, columns) = self.read_definition(client).await?;
-        let relation =
-            match &self.relation {
-                Some(relation) if columns == self.columns => Arc::clone(relation),
-                _ => {
-                    let catalog = read_type_catalog(client).await?;
-                    let key: Vec<String> = table.key.iter().map(|column| column.name.clone()).collect();
-                    let relation = Relation::from_columns(self.chunk.table.clone(), columns.clone(), &catalog)?
-                        .with_key(&key, |table, column| Error::SnapshotKeyColumn {
-                            table: table.to_string(),
-                            column: column.to_owned(),
-                        })?;
-                    self.columns = columns;
-                    let relation = Arc::new(relation);
-                    self.relation = Some(Arc::clone(&relation));
-                    relation
-                }
-            };
+        let relation = self.read_relation(client, &table, columns).await?;
         let commit_timestamp_nanos = read_snapshot_time(client).await?;
         let limit = self.page_rows;
         let copy = build_page_copy(
@@ -656,7 +770,7 @@ impl PostgresSnapshot {
         }
         drop(rows);
         let (after, columns_after) = self.read_definition(client).await?;
-        if after.from != table.from || after.key != table.key || columns_after != self.columns {
+        if after.from != table.from || after.split != table.split || columns_after != self.columns {
             return Err(Error::SnapshotDefinitionChanged {
                 table: self.chunk.table.to_string(),
             });
@@ -698,6 +812,131 @@ impl PostgresSnapshot {
         Ok(Some((buffer, exhausted)))
     }
 
+    /// The relation the page decodes its rows with: the one read before, while the columns are the same.
+    async fn read_relation(
+        &mut self,
+        client: &Client,
+        table: &KeyedTable,
+        columns: Vec<(String, u32, i32)>,
+    ) -> Result<Arc<Relation>> {
+        if let Some(relation) = &self.relation
+            && columns == self.columns
+        {
+            return Ok(Arc::clone(relation));
+        }
+        let catalog = read_type_catalog(client).await?;
+        let key: Vec<String> = table.split.key().iter().map(|column| column.name.clone()).collect();
+        let relation = Relation::from_columns(self.chunk.table.clone(), columns.clone(), &catalog)?.with_key(
+            &key,
+            |table, column| Error::SnapshotKeyColumn {
+                table: table.to_string(),
+                column: column.to_owned(),
+            },
+        )?;
+        self.columns = columns;
+        let relation = Arc::new(relation);
+        self.relation = Some(Arc::clone(&relation));
+        Ok(relation)
+    }
+
+    /// The next batch of a chunk of pages: one queued from the last range read, or the first of the next range.
+    async fn read_pages_batch(&mut self) -> Result<Option<ChangeBatch<()>>> {
+        loop {
+            if let Some(batch) = self.queued.pop_front() {
+                self.tally.count(&batch);
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    table = %self.chunk.table,
+                    rows = batch.batch().num_rows(),
+                    "Yielded a batch"
+                );
+                return Ok(Some(batch));
+            }
+            let Some(client) = self.client.take() else {
+                return Ok(None);
+            };
+            if self.pages.as_ref().is_none_or(|pages| pages.next >= pages.stop) {
+                self.client = Some(client);
+                self.close().await;
+                self.log_end();
+                return Ok(None);
+            }
+            let range = async {
+                simple_query(&client, "BEGIN READ ONLY").await?;
+                self.read_pages(&client).await?;
+                simple_query(&client, "COMMIT").await?;
+                Ok::<_, Error>(())
+            }
+            .await;
+            self.client = Some(client);
+            range?;
+        }
+    }
+
+    /// Reads the next range of pages inside the open transaction into batches, then sizes the next range to about
+    /// one batch by the rows and bytes this one held, doubling it past pages that held none.
+    async fn read_pages(&mut self, client: &Client) -> Result<()> {
+        let (table, columns) = self.read_definition(client).await?;
+        let relation = self.read_relation(client, &table, columns).await?;
+        let commit_timestamp_nanos = read_snapshot_time(client).await?;
+        let Some(PageCursor { next, stop, step }) = self.pages.as_ref().map(|p| PageCursor { ..*p }) else {
+            return Ok(());
+        };
+        let to = next.saturating_add(step).min(stop);
+        let copy = build_pages_copy(&table, &self.columns, next, to);
+        let mut rows = Box::pin(client.copy_out_simple(&copy).await.map_err(|source| Error::Postgres {
+            context: format!("copying a snapshot page range of table {}", self.chunk.table),
+            source,
+        })?);
+        let mut buffer = TableBuffer::new(Arc::clone(&relation));
+        let mut key = Vec::new();
+        let (mut read, mut bytes) = (0u64, 0u64);
+        while let Some(row) = rows.next().await {
+            let row = row.map_err(|source| Error::Postgres {
+                context: format!("copying a snapshot page range of table {}", self.chunk.table),
+                source,
+            })?;
+            buffer.append_copy_row(
+                Operation::Snapshot,
+                commit_timestamp_nanos,
+                SNAPSHOT_POSITION,
+                &row,
+                &mut self.buffer,
+                &mut key,
+            )?;
+            read += 1;
+            if buffer.len() >= self.batch_rows || buffer.bytes() >= self.batch_bytes {
+                bytes += buffer.bytes() as u64;
+                let full = std::mem::replace(&mut buffer, TableBuffer::new(Arc::clone(&relation)));
+                self.queued.push_back(full.finish((), &mut self.altered)?);
+            }
+        }
+        drop(rows);
+        let (after, columns_after) = self.read_definition(client).await?;
+        if after.from != table.from || after.split != table.split || columns_after != self.columns {
+            self.queued.clear();
+            return Err(Error::SnapshotDefinitionChanged {
+                table: self.chunk.table.to_string(),
+            });
+        }
+        if buffer.len() > 0 {
+            bytes += buffer.bytes() as u64;
+            self.queued.push_back(buffer.finish((), &mut self.altered)?);
+        }
+        let pages = to - next;
+        let step = match read {
+            0 => step.saturating_mul(2),
+            _ => {
+                let by_rows = self.batch_rows as u64 * pages / read;
+                let by_bytes = (self.batch_bytes as u64 * pages).checked_div(bytes).unwrap_or(by_rows);
+                by_rows.min(by_bytes)
+            }
+        }
+        .clamp(1, MAX_STEP_PAGES);
+        self.pages = Some(PageCursor { next: to, stop, step });
+        Ok(())
+    }
+
     /// Ends the session, which the server sees end at once.
     async fn close(&mut self) {
         if let (Some(client), Some(task)) = (self.client.take(), self.connection.take()) {
@@ -716,6 +955,7 @@ impl BatchStream for PostgresSnapshot {
         self.failure.check(|| CoreError::SnapshotFailed)?;
         let next = self.read_next_batch().await;
         if self.failure.record(&next) {
+            self.queued.clear();
             // dropping the client in a failed transaction ends the session, which rolls it back
             self.close().await;
         }
@@ -803,7 +1043,7 @@ mod tests {
         let table = KeyedTable {
             oid: "16384".to_owned(),
             from: "ONLY \"public\".\"t\"".to_owned(),
-            key: key(),
+            split: SplitBasis::Identity(key()),
         };
         let columns = [("tenant".to_owned(), 23, -1), ("Order".to_owned(), 1043, 24)];
         let start = ["1".to_owned(), "a".to_owned()];
@@ -826,11 +1066,28 @@ mod tests {
     }
 
     #[test]
+    fn copies_a_range_of_pages_by_their_tuple_ids() {
+        let table = KeyedTable {
+            oid: "16384".to_owned(),
+            from: "ONLY \"public\".\"t\"".to_owned(),
+            split: SplitBasis::Pages {
+                storage: "16384".to_owned(),
+            },
+        };
+
+        assert_eq!(
+            build_pages_copy(&table, &[("id".to_owned(), 23, -1)], 4, 8),
+            "COPY (SELECT \"id\" FROM ONLY \"public\".\"t\" WHERE ctid >= '(4,0)'::tid AND ctid < '(8,0)'::tid) \
+             TO STDOUT"
+        );
+    }
+
+    #[test]
     fn steps_to_the_next_bound_in_key_order() {
         let table = KeyedTable {
             oid: "16384".to_owned(),
             from: "ONLY \"public\".\"t\"".to_owned(),
-            key: key(),
+            split: SplitBasis::Identity(key()),
         };
 
         assert_eq!(

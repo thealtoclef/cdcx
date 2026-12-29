@@ -1,14 +1,14 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, TimestampNanosecondType, UInt64Type};
 use cdcx_core::{
-    BatchStream, COMMIT_TIMESTAMP_COLUMN, MAX_BATCH_BYTES, OPERATION_COLUMN, POSITION_COLUMN, SnapshotChunk,
-    SnapshotPlanOptions, TableRef,
+    BatchStream, COMMIT_TIMESTAMP_COLUMN, ChunkSplit, MAX_BATCH_BYTES, OPERATION_COLUMN, POSITION_COLUMN,
+    SnapshotChunk, SnapshotPlanOptions, TableRef,
 };
 use cdcx_mysql::{MysqlSnapshot, PlanOptions, PositionKind, SnapshotOptions, plan_snapshot};
 use mysql_async::prelude::Queryable;
 use std::time::Duration;
 
-use crate::fixture::{DATABASE, Fixture, insert_series, rows};
+use crate::fixture::{DATABASE, Fixture, identity, insert_series, rows};
 
 fn ids(batches: &[cdcx_core::ChangeBatch<()>]) -> Vec<i32> {
     let mut ids: Vec<i32> = batches
@@ -146,20 +146,123 @@ async fn reads_an_empty_table_as_no_batches() {
 }
 
 #[tokio::test]
-async fn fails_to_plan_a_missing_table_or_one_without_a_primary_key() {
-    let f = Fixture::new(&["CREATE TABLE keyless (id int)"]).await;
+async fn fails_to_plan_a_missing_table() {
+    let f = Fixture::new(&[]).await;
+    let options = PlanOptions {
+        plan: SnapshotPlanOptions {
+            table: TableRef::new(DATABASE, "missing"),
+            chunk_rows: 10,
+        },
+        timeouts: Default::default(),
+    };
 
-    for (table, expected) in [("missing", "test.missing"), ("keyless", "no primary key")] {
-        let options = PlanOptions {
-            plan: SnapshotPlanOptions {
-                table: TableRef::new(DATABASE, table),
-                chunk_rows: 10,
-            },
-            timeouts: Default::default(),
-        };
-        let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
-        assert!(err.contains(expected), "{err}");
+    let err = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
+
+    assert!(err.contains("test.missing"), "{err}");
+}
+
+#[tokio::test]
+async fn reads_every_row_once_across_chunks_of_an_index_s_values_in_a_table_without_a_row_identity() {
+    // values repeat, and a case-insensitive collation holds values that compare equal but differ as text
+    let f = Fixture::new(&[
+        "CREATE TABLE heap (id int, grp varchar(8), KEY by_grp (grp))",
+        &insert_series(
+            "heap",
+            1000,
+            "i, CASE WHEN i % 10 = 0 THEN NULL WHEN i % 2 = 0 THEN CONCAT('g', i % 7) ELSE CONCAT('G', i % 7) END",
+        ),
+        "INSERT INTO heap VALUES (1, 'G1')",
+    ])
+    .await;
+
+    let chunks = f.plan("heap", 100).await;
+    // values below the first bound, NULLs and values above the last land in the open chunks
+    f.execute("INSERT INTO heap VALUES (1001, 'a'), (1002, NULL), (1003, 'z')")
+        .await;
+    let mut batches = Vec::new();
+    for chunk in chunks.clone() {
+        batches.extend(f.read_chunk(chunk, 7, MAX_BATCH_BYTES).await);
     }
+
+    assert!(chunks.len() >= 5, "{chunks:?}");
+    assert!(chunks.iter().all(|chunk| chunk.key == ["grp"]
+        && chunk.split
+            == ChunkSplit::Index {
+                name: "by_grp".to_owned()
+            }));
+    assert_eq!(ids(&batches), [1].into_iter().chain(1..=1003).collect::<Vec<_>>());
+    assert!(batches.iter().all(|batch| batch.batch().num_rows() <= 7));
+    assert!(batches.iter().all(|batch| identity(batch.batch()).is_empty()));
+}
+
+#[tokio::test]
+async fn pages_through_an_index_s_values_whole_groups_at_a_time_and_a_large_group_or_its_nulls_alone() {
+    // groups of three values that compare equal but differ as text, a group larger than a page, and more NULLs than
+    // a page holds, read in pages of ten rows
+    let f = Fixture::new(&[
+        "CREATE TABLE grouped (id int, grp varchar(8), KEY by_grp (grp))",
+        &insert_series(
+            "grouped",
+            300,
+            "i, CASE WHEN i <= 30 THEN NULL WHEN i <= 80 THEN 'big' \
+             ELSE CONCAT(IF(i % 2 = 0, 'k', 'K'), LPAD(i DIV 3, 3, '0')) END",
+        ),
+    ])
+    .await;
+
+    let chunks = f.plan("grouped", 1000).await;
+    let batches = f.read_chunk(chunks[0].clone(), 10, MAX_BATCH_BYTES).await;
+
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(ids(&batches), (1..=300).collect::<Vec<_>>());
+    assert!(batches.iter().all(|batch| batch.batch().num_rows() <= 10));
+}
+
+#[tokio::test]
+async fn reads_a_table_without_a_row_identity_or_an_index_in_one_statement_per_partition() {
+    let f = Fixture::new(&[
+        "CREATE TABLE bare (id int, body text)",
+        &insert_series("bare", 1000, "i, REPEAT('x', 100)"),
+        "CREATE TABLE bare_parts (id int) PARTITION BY HASH (id) PARTITIONS 3",
+        &insert_series("bare_parts", 30, "i"),
+    ])
+    .await;
+
+    let bare = f.plan("bare", 10).await;
+    let parts = f.plan("bare_parts", 10).await;
+    let batches = f.read_chunk(bare[0].clone(), 64, MAX_BATCH_BYTES).await;
+    let mut part_batches = Vec::new();
+    for chunk in parts.clone() {
+        part_batches.extend(f.read_chunk(chunk, 64, MAX_BATCH_BYTES).await);
+    }
+
+    assert_eq!(bare.len(), 1);
+    assert_eq!(bare[0].split, ChunkSplit::Table);
+    assert_eq!(parts.len(), 3);
+    assert_eq!(batches.len(), 16);
+    assert_eq!(ids(&batches), (1..=1000).collect::<Vec<_>>());
+    assert_eq!(ids(&part_batches), (1..=30).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn fails_to_read_a_chunk_once_the_index_it_splits_by_is_dropped() {
+    let f = Fixture::new(&["CREATE TABLE reindexed (id int, KEY by_id (id))"]).await;
+    let [chunk] = f.plan("reindexed", 1000).await.try_into().unwrap();
+    f.execute("DROP INDEX by_id ON reindexed").await;
+
+    let options = SnapshotOptions {
+        chunk,
+        timeouts: Default::default(),
+        batch_rows: 10,
+        batch_bytes: MAX_BATCH_BYTES,
+    };
+    let err = MysqlSnapshot::start(&f.connection, options)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+
+    assert!(err.contains("index by_id") && err.contains("whole table"), "{err}");
 }
 
 #[tokio::test]

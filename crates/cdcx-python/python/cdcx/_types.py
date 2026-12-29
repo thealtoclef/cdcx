@@ -12,9 +12,19 @@ class SnapshotPartition(TypedDict):
     bound: str
 
 
+class ChunkSplit(TypedDict):
+    """What a chunk's bounds range over: the row identity's columns, the leading column of the index `index` in a
+    table without a row identity, the pages of a table without one while its storage is `storage`, or nothing, for
+    a table read as a whole."""
+
+    kind: Literal["identity", "index", "pages", "table"]
+    index: str | None
+    storage: str | None
+
+
 class SnapshotChunk(TypedDict):
-    """A row identity range of a table's snapshot, within one partition of a partitioned table; the caller stores it
-    as JSON and passes it back to read it.
+    """A range of a table's snapshot, within one partition of a partitioned table; the caller stores it as JSON and
+    passes it back to read it.
 
     `table` may come back as a list, as JSON gives it.
     """
@@ -25,6 +35,7 @@ class SnapshotChunk(TypedDict):
     key_types: list[str]
     start: list[str | None] | None
     end: list[str | None] | None
+    split: ChunkSplit
 
 
 class BinlogHealth(TypedDict):

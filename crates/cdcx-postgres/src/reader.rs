@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,9 +16,9 @@ use tokio_postgres::{Client, Config, CopyBothDuplex};
 
 use super::Lsn;
 use super::session::{
-    CLOSE_TIMEOUT, Polled, Relation as CatalogRelation, check_publication, check_replica_identity, check_slot_plugin,
-    connect, disconnect, parse_config, poll_until, query_lsn, quote_identifier, quote_literal, read_identity,
-    read_table_oids, read_type_catalog, simple_query,
+    CLOSE_TIMEOUT, GeneratedColumns, Polled, Relation as CatalogRelation, check_publication, check_slot_plugin,
+    connect, disconnect, parse_config, poll_until, query_lsn, quote_identifier, quote_literal, read_generated_columns,
+    read_identity, read_table_oids, read_type_catalog, simple_query,
 };
 use super::table::{Relation, RowChange, TableBuffer, Tuple};
 use super::types::{TypeCatalog, warn_altered};
@@ -167,7 +167,15 @@ async fn read_slot_health(client: &Client, slot: &str) -> Result<Option<SlotHeal
 
 /// Checks the slot and the publication, and reads the requested tables' OIDs and the type catalog, on a plain
 /// connection that closes after.
-async fn check_source(config: &Config, options: &ReadOptions) -> Result<(HashMap<u64, TableRef>, TypeCatalog)> {
+/// What a read checks and reads of the source before it starts.
+struct Source {
+    oids: HashMap<u64, TableRef>,
+    catalog: TypeCatalog,
+    generated: HashMap<TableRef, GeneratedColumns>,
+    generated_published: bool,
+}
+
+async fn check_source(config: &Config, options: &ReadOptions) -> Result<Source> {
     let (client, task) = connect(config).await?;
     let checked = async {
         check_slot(&client, options).await?;
@@ -188,8 +196,19 @@ async fn check_source(config: &Config, options: &ReadOptions) -> Result<(HashMap
             });
         }
         let oids = read_table_oids(&client, &options.tables).await?;
-        check_publication(&client, &options.publication, &options.tables).await?;
-        Ok((oids, read_type_catalog(&client).await?))
+        let generated_published = check_publication(&client, &options.publication, &options.tables).await?;
+        // every change a read returns was written before it started, so the catalog now names every generated
+        // column a change can hold but one dropped or renamed since
+        let mut generated = HashMap::with_capacity(options.tables.len());
+        for table in &options.tables {
+            generated.insert(table.clone(), read_generated_columns(&client, table).await?);
+        }
+        Ok(Source {
+            oids,
+            catalog: read_type_catalog(&client).await?,
+            generated,
+            generated_published,
+        })
     }
     .await;
     disconnect(client, task).await;
@@ -232,6 +251,10 @@ pub struct PostgresReader {
     catalog: TypeCatalog,
     /// whether the catalog was read again for a type the one read at the start lacked
     catalog_reread: bool,
+    /// each requested table's generated columns, which the read leaves out, as a snapshot does
+    generated: HashMap<TableRef, GeneratedColumns>,
+    /// whether the publication publishes generated columns, so they are in the rows
+    generated_published: bool,
     /// the types pgoutput announced by name before a Relation message that uses them
     types: HashMap<u32, Arc<str>>,
     relations: RelationMap<Relation>,
@@ -277,7 +300,12 @@ impl PostgresReader {
         }
         .check()?;
         let config = parse_config(connection)?;
-        let (oids, catalog) = check_source(&config, &options).await?;
+        let Source {
+            oids,
+            catalog,
+            generated,
+            generated_published,
+        } = check_source(&config, &options).await?;
         // the replication connection runs nothing but the stream: a query that opens a published table there would
         // leave its current definition cached in the walsender, which decoding would then apply to older rows
         let mut replication = config.clone();
@@ -324,6 +352,8 @@ impl PostgresReader {
             catalog_session: None,
             catalog,
             catalog_reread: false,
+            generated,
+            generated_published,
             types: HashMap::new(),
             position: options.start,
             options,
@@ -356,35 +386,21 @@ impl PostgresReader {
         Ok(client)
     }
 
-    /// The row identity's columns a Relation message stands for. Under a default or index identity they are the
-    /// columns it flags, an index identity checked again to be the primary key's on a table that has one, since it
-    /// may have changed since the read started. A table that logs full old rows flags every column and one that logs
-    /// none flags none, so its identity is read from the current catalog.
-    async fn read_relation_key(&mut self, table: &TableRef, body: &RelationBody, lsn: Lsn) -> Result<Vec<String>> {
-        let relation = CatalogRelation::Oid(body.rel_id());
-        let key = match body.replica_identity() {
-            ReplicaIdentity::Default => Relation::flagged_key(body)?,
-            ReplicaIdentity::Index => {
-                check_replica_identity(self.catalog_client().await?, table, &relation).await?;
-                Relation::flagged_key(body)?
-            }
+    /// The row identity's columns a Relation message stands for: under a default or index identity, the columns it
+    /// flags, none for a table that had no primary key when the change was written. A table that logs full old rows
+    /// flags every column and one that logs none flags none, so its identity is read from the current catalog. A
+    /// table without one is read as rows without an identity.
+    async fn read_relation_key(&mut self, body: &RelationBody) -> Result<Vec<String>> {
+        Ok(match body.replica_identity() {
+            ReplicaIdentity::Default | ReplicaIdentity::Index => Relation::flagged_key(body)?,
             ReplicaIdentity::Full | ReplicaIdentity::Nothing => {
-                read_identity(self.catalog_client().await?, table, &relation)
+                read_identity(self.catalog_client().await?, &CatalogRelation::Oid(body.rel_id()))
                     .await?
                     .into_iter()
                     .map(|(name, _)| name)
                     .collect()
             }
-        };
-        // a table whose primary key was dropped when the change was written flags nothing, and its rows there have
-        // no identity to mark
-        if key.is_empty() {
-            return Err(Error::RelationWithoutIdentity {
-                table: table.to_string(),
-                lsn: lsn.to_string(),
-            });
-        }
-        Ok(key)
+        })
     }
 
     /// Releases the connections of a read that failed.
@@ -511,7 +527,18 @@ impl PostgresReader {
                 let Some(table) = self.relations.resolve(u64::from(body.rel_id()), &announced)? else {
                     return Ok(());
                 };
-                let relation = match Relation::from_body(table.clone(), &body, &self.catalog, &HashMap::new()) {
+                let generated = self.generated.get(&table).cloned().unwrap_or_default();
+                let left_out = match self.generated_published {
+                    true => generated.names,
+                    false => HashSet::new(),
+                };
+                let relation = match Relation::from_body(
+                    table.clone(),
+                    &body,
+                    &self.catalog,
+                    &HashMap::new(),
+                    &left_out,
+                ) {
                     // a type committed a moment before the read started can be missing from the catalog read at its
                     // start, as a commit is in the WAL before it is visible; one that is not in the current catalog
                     // either was dropped since the change was written. every change of the read was committed before
@@ -522,16 +549,16 @@ impl PostgresReader {
                             self.catalog = read_type_catalog(self.catalog_client().await?).await?;
                             self.catalog_reread = true;
                         }
-                        Relation::from_body(table.clone(), &body, &self.catalog, &self.types)?
+                        Relation::from_body(table.clone(), &body, &self.catalog, &self.types, &left_out)?
                     }
                     resolved => resolved?,
                 };
-                let key = self.read_relation_key(&table, &body, Lsn::from(lsn)).await?;
-                let relation = Arc::new(relation.with_key(&key, |table, column| Error::RelationKey {
-                    table: table.to_string(),
-                    column: column.to_owned(),
-                    lsn: Lsn::from(lsn).to_string(),
-                })?);
+                // a key holding a generated column is logged without it, only part of the key
+                let key = match generated.keyed {
+                    true => Vec::new(),
+                    false => self.read_relation_key(&body).await?,
+                };
+                let relation = Arc::new(relation.with_change_key(&key));
                 // a changed table definition starts a new batch with the new schema
                 if self
                     .buffers
@@ -566,7 +593,7 @@ impl PostgresReader {
                     (None, Some(old)) => self
                         .relations
                         .get(u64::from(update.rel_id()), Lsn::from(lsn))?
-                        .filter(|relation| relation.changes_key(old, update.new_tuple().tuple_data()))
+                        .filter(|relation| relation.moves_row(old, update.new_tuple().tuple_data()))
                         .map(|_| Tuple::Row(old)),
                     (None, None) => None,
                 };

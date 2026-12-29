@@ -55,10 +55,7 @@ pub enum Error {
     },
 
     /// `identity` names what the table lacks, as its source defines a row identity
-    #[error(
-        "Table {table} has no {identity}, so its rows cannot be identified: a snapshot splits a table by its row \
-         identity and a merge of its changes needs it; add a primary key"
-    )]
+    #[error("Table {table} has no {identity}, which its source said it splits the table's snapshot by")]
     NoRowIdentity { table: String, identity: String },
 
     #[error("Row identity of table {table} names column {column}, past its {columns} columns")]
@@ -71,7 +68,13 @@ pub enum Error {
     #[error("Snapshot chunk bound of table {table} holds NULL in key column {column}, which is never NULL")]
     NullKeyBound { table: String, column: String },
 
-    #[error("Row identity of table {table} is ({current}) but the snapshot chunk was planned on ({planned})")]
+    #[error("Snapshot chunk bound of table {table} is {bound}, which is not one page number")]
+    InvalidPageBound { table: String, bound: String },
+
+    #[error(
+        "Snapshot chunk of table {table} was planned on ({planned}), but the table now splits by ({current}); plan \
+         its snapshot again"
+    )]
     SnapshotKeyChanged {
         table: String,
         planned: String,

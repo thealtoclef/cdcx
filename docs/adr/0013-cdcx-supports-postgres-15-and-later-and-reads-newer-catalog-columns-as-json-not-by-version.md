@@ -9,7 +9,7 @@ check spreads version knowledge through the code, and every new major adds branc
 
 - For the 17 and 18 columns: branch on the version, or read the column as JSON from its row
   (`to_jsonb(row) ->> 'column'`), which is absent on a server without it.
-- Detect published generated columns from the stream, by looking up the names in a Relation message in the catalog.
+- For a publication that publishes generated columns: reject it, or leave the generated columns out of the changes.
 
 ## Decision
 
@@ -22,12 +22,17 @@ A catalog column a newer major added is read as JSON from its row, so one query 
 - A publication publishes generated columns when its `pubgencols` is present and not `n`; before 18 it is absent,
   and no publication can.
 
-Detecting generated columns from the stream was rejected: a Relation message carries no generated flag, so the
-names must be looked up in the current catalog, which misses a column renamed or dropped since, and the read fails
-only at the first change instead of before it starts.
+Such a publication is read, not rejected: what it publishes is the source's configuration, and it publishes more
+than a snapshot reads, never less. A Relation message carries no generated flag, so a read looks up each requested
+table's generated columns in the catalog when it starts, in one query per table, and leaves the values of those
+names out of the changes. Every change a read returns was written before it started, so the catalog then holds
+every generated column a change can carry, but one dropped or renamed since.
 
 ## Consequences
 
 - No version branch in the code; a new major needs a change only if it changes behaviour.
 - On Postgres 15 and 16 an invalidated slot's error does not name the cause. On 15 the only cause is removed WAL
   (`max_slot_wal_keep_size`); 16 adds causes that apply only to a slot on a standby.
+- A generated column dropped or renamed after a change was written is not found in the catalog under the name the
+  Relation message gives, so it stays in the batches of the changes written before it, a column the snapshot
+  lacks.

@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use cdcx_core::{
-    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, ReadTally, SnapshotChunk,
-    SnapshotPartition, SnapshotPlanOptions, SnapshotSource, TableRef, check_chunk_key,
+    BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, KeyColumn, Operation, PageCount, ReadTally,
+    SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SplitBasis, TableRef, check_chunk_split,
 };
 use google_cloud_spanner::batch::Partition;
 use google_cloud_spanner::client::DatabaseClient;
@@ -38,7 +38,8 @@ pub struct SnapshotOptions {
 
 /// Splits a table's snapshot into chunks of about `chunk_rows` rows each, by ranges of its primary key. It steps
 /// through the key one chunk at a time, so each planning query reads at most `chunk_rows + 1` keys. The first chunk is
-/// open at its start and the last at its end, so rows with keys added after planning are still read.
+/// open at its start and the last at its end, so rows with keys added after planning are still read. A table declared
+/// with `PRIMARY KEY ()` holds one row at most, so it is one chunk.
 pub async fn plan_snapshot(
     connection: &crate::Connection,
     options: &SnapshotPlanOptions,
@@ -63,12 +64,12 @@ struct Planner {
 impl SnapshotSource for Planner {
     type Error = Error;
 
-    async fn read_key(&mut self, table: &TableRef) -> Result<Vec<KeyColumn>> {
+    async fn read_split(&mut self, table: &TableRef) -> Result<SplitBasis> {
         let key = read_key(&self.client, table).await?;
         for column in &key {
             parse_key_type(table, column)?;
         }
-        Ok(key)
+        Ok(split_by(key))
     }
 
     async fn read_partitions(&mut self, _table: &TableRef) -> Result<Vec<SnapshotPartition>> {
@@ -83,6 +84,7 @@ impl SnapshotSource for Planner {
         key: &[KeyColumn],
         start: Option<&[Option<String>]>,
         rows: u64,
+        _: bool,
     ) -> Result<Option<Vec<Option<String>>>> {
         let key = KeyTypes::parse(table, key)?;
         let mut filter = RangeFilter::default();
@@ -111,6 +113,21 @@ impl SnapshotSource for Planner {
             })
             .collect::<Result<_>>()
             .map(Some)
+    }
+
+    async fn read_pages(&mut self, table: &TableRef, _: Option<&str>) -> Result<PageCount> {
+        Err(unexpected(
+            &format!("planning a snapshot of table {table}"),
+            "a split by pages, which Spanner never splits a table by",
+        ))
+    }
+}
+
+/// How a table's snapshot splits: by its primary key, or, declared with `PRIMARY KEY ()`, as a whole.
+fn split_by(key: Vec<KeyColumn>) -> SplitBasis {
+    match key.is_empty() {
+        true => SplitBasis::Table,
+        false => SplitBasis::Identity(key),
     }
 }
 
@@ -312,7 +329,7 @@ struct ChunkRead {
 }
 
 impl SpannerSnapshot {
-    /// Checks that the table still has the chunk's primary key, then reads nothing until the first batch.
+    /// Checks that the table still splits as the chunk was planned, then reads nothing until the first batch.
     pub async fn start(connection: &crate::Connection, options: SnapshotOptions) -> Result<Self> {
         let limits = BatchSize {
             rows: options.batch_rows,
@@ -320,7 +337,10 @@ impl SpannerSnapshot {
         };
         limits.check()?;
         let client = connect(connection).await?;
-        check_chunk_key(&options.chunk, &read_key(&client, &options.chunk.table).await?)?;
+        check_chunk_split(
+            &options.chunk,
+            &split_by(read_key(&client, &options.chunk.table).await?),
+        )?;
         tracing::info!(
             target: LOG_TARGET,
             table = %options.chunk.table,
@@ -344,7 +364,7 @@ impl SpannerSnapshot {
     async fn partition(&self) -> Result<ChunkRead> {
         let table = &self.chunk.table;
         let key_columns = read_key(&self.client, table).await?;
-        check_chunk_key(&self.chunk, &key_columns)?;
+        check_chunk_split(&self.chunk, &split_by(key_columns.clone()))?;
         let key = KeyTypes::parse(table, &key_columns)?;
         let columns = read_columns(&self.client, table).await?;
         let key_positions = key_columns

@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cdcx_core::{DiscoveredTable, Error as CoreError, KeyColumn, TableRef};
+use cdcx_core::{DiscoveredTable, Error as CoreError, KeyColumn, SplitBasis, TableRef};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Row, Value};
 
@@ -342,9 +342,10 @@ pub(crate) async fn read_relation(conn: &mut Conn, table: &TableRef) -> Result<R
     Ok(read_table(conn, table).await?.0)
 }
 
-/// A table's relation, and its row identity's columns in key order, each with its full type as the catalog writes
-/// it (`bigint unsigned`, `varchar(36)`), which a snapshot bound is written as a literal of.
-pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Relation, Vec<KeyColumn>)> {
+/// A table's relation, and how its snapshot is split: by its row identity's columns in key order, or else by an
+/// index's leading column, each with its full type as the catalog writes it (`bigint unsigned`, `varchar(36)`),
+/// which a snapshot bound is written as a literal of, or else as a whole.
+pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Relation, SplitBasis)> {
     let query = format!(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME, NUMERIC_PRECISION, NUMERIC_SCALE, EXTRA \
          FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
@@ -389,59 +390,55 @@ pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Rel
             redefined: None,
         });
     }
-    let (names, primary_key) = read_identity(conn, table, &virtual_columns).await?;
-    let key: Vec<usize> = names
-        .iter()
-        .map(|name| {
-            columns
-                .iter()
-                .position(|column| column.name == *name)
-                .ok_or_else(|| unexpected(&query, format!("no row identity column {name}")))
-        })
-        .collect::<Result<_>>()?;
-    let key_columns = key
-        .iter()
-        .zip(names)
-        .map(|(&index, name)| KeyColumn {
-            name,
-            sql_type: column_types[index].clone(),
-        })
-        .collect();
+    let identity = read_identity(conn, table, &virtual_columns).await?;
+    let position = |name: &str| {
+        columns
+            .iter()
+            .position(|column| column.name == name)
+            .ok_or_else(|| unexpected(&query, format!("no indexed column {name}")))
+    };
+    let key_column = |index: usize| KeyColumn {
+        name: columns[index].name.clone(),
+        sql_type: column_types[index].clone(),
+    };
+    let (key, primary_key, split) = match identity {
+        Identity::Key {
+            columns: names,
+            primary_key,
+        } => {
+            let key: Vec<usize> = names.iter().map(|name| position(name)).collect::<Result<_>>()?;
+            let split = SplitBasis::Identity(key.iter().map(|&index| key_column(index)).collect());
+            (key, primary_key, split)
+        }
+        Identity::Index { name, column } => {
+            let column = key_column(position(&column)?);
+            (Vec::new(), false, SplitBasis::Index { name, column })
+        }
+        Identity::None => (Vec::new(), false, SplitBasis::Table),
+    };
     let relation = Relation {
         table: table.clone(),
         columns,
         key,
         primary_key,
     };
-    Ok((relation, key_columns))
+    Ok((relation, split))
 }
 
-/// What a MySQL table without a row identity lacks, as the error for it names it.
-const IDENTITY: &str = "primary key, nor a unique index whose columns are all NOT NULL and whole, without a prefix, \
-                        an expression or a virtual generated column";
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum IdentityCandidate {
-    Rejected,
-    Unknown,
-    Usable,
+/// What identifies a table's rows, or what else splits its snapshot.
+enum Identity {
+    /// the row identity's columns, in key order, and whether they are the primary key's
+    Key { columns: Vec<String>, primary_key: bool },
+    /// no row identity, but an index whose leading column ranges of rows can be read by
+    Index { name: String, column: String },
+    /// neither
+    None,
 }
 
-fn identify_index_column(
-    index: &str,
-    unique: bool,
-    not_null: bool,
-    whole: bool,
-    stored: Option<bool>,
-) -> IdentityCandidate {
-    if index == "PRIMARY" {
-        return IdentityCandidate::Usable;
-    }
-    match (unique && not_null && whole, stored) {
-        (false, _) | (_, Some(false)) => IdentityCandidate::Rejected,
-        (true, None) => IdentityCandidate::Unknown,
-        (true, Some(true)) => IdentityCandidate::Usable,
-    }
+/// Whether an index's column can identify a row: every column of a primary key can, a prefix of one included, and
+/// InnoDB clusters on it; a unique index's can when NOT NULL, whole and stored.
+fn identifies_row(index: &str, unique: bool, not_null: bool, whole: bool, stored: bool) -> bool {
+    index == "PRIMARY" || (unique && not_null && whole && stored)
 }
 
 fn is_stored(extra: &str) -> bool {
@@ -454,9 +451,8 @@ pub struct DiscoveryOptions {
     pub schema: String,
 }
 
-/// Lists base tables in one database, reporting which lack a catalog row identity.
-/// This does not validate whether a table can be replicated. If hidden key metadata prevents determining a
-/// table's identity, discovery fails rather than reporting that the table lacks a key.
+/// Lists base tables in one database. Every one can be read: a table without a row identity is read as rows
+/// without one.
 pub async fn discover_tables(connection: &str, options: &DiscoveryOptions) -> Result<Vec<DiscoveredTable>> {
     let opts = parse_opts(connection)?;
     let mut conn = connect(&opts).await?;
@@ -466,50 +462,17 @@ pub async fn discover_tables(connection: &str, options: &DiscoveryOptions) -> Re
 }
 
 async fn discover_schema(conn: &mut Conn, schema: &str) -> Result<Vec<DiscoveredTable>> {
-    // discovery only asks if an index qualifies; reading the identity still needs SHOW INDEX's server order
-    const QUERY: &str = "SELECT t.TABLE_NAME, s.INDEX_NAME, s.NULLABLE, s.SUB_PART, s.EXPRESSION, c.EXTRA \
-         FROM information_schema.TABLES t \
-         LEFT JOIN information_schema.STATISTICS s ON s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME \
-           AND s.NON_UNIQUE = 0 \
-         LEFT JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = s.TABLE_SCHEMA AND c.TABLE_NAME = s.TABLE_NAME \
-           AND c.COLUMN_NAME = s.COLUMN_NAME \
-         WHERE t.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'BASE TABLE'";
+    const QUERY: &str = "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME";
     let rows: Vec<Row> = conn.exec(QUERY, (schema,)).await.map_err(|source| Error::Mysql {
-        context: "reading table identities from the catalog".to_owned(),
+        context: "reading the tables of a database from the catalog".to_owned(),
         source,
     })?;
-    let mut tables = BTreeMap::<_, BTreeMap<_, IdentityCandidate>>::new();
-    for row in &rows {
-        let indexes = tables.entry(required(row, 0, QUERY)?).or_default();
-        if let Some(index) = text(row, 1, QUERY)? {
-            let not_null = required(row, 2, QUERY)?.is_empty();
-            let whole = text(row, 3, QUERY)?.is_none() && text(row, 4, QUERY)?.is_none();
-            // column grants can hide COLUMNS rows while leaving their indexes visible
-            let stored = text(row, 5, QUERY)?.as_deref().map(is_stored);
-            let candidate = identify_index_column(&index, true, not_null, whole, stored);
-            indexes
-                .entry(index)
-                .and_modify(|status| *status = (*status).min(candidate))
-                .or_insert(candidate);
-        }
-    }
-    // one rejected column disqualifies an index, but one usable index identifies a table
-    tables
-        .into_iter()
-        .map(|(name, indexes)| {
-            let rejection_reason = match indexes.into_values().max() {
-                Some(IdentityCandidate::Usable) => None,
-                Some(IdentityCandidate::Unknown) => {
-                    return Err(Error::IdentityMetadataHidden {
-                        schema: schema.to_owned(),
-                        table: name,
-                    });
-                }
-                Some(IdentityCandidate::Rejected) | None => Some(format!("No {IDENTITY}")),
-            };
+    rows.iter()
+        .map(|row| {
             Ok(DiscoveredTable {
-                table: TableRef::new(schema, name),
-                rejection_reason,
+                table: TableRef::new(schema, required(row, 0, QUERY)?),
+                rejection_reason: None,
             })
         })
         .collect()
@@ -519,16 +482,14 @@ async fn discover_schema(conn: &mut Conn, schema: &str) -> Result<Vec<Discovered
 /// first unique index whose columns are all NOT NULL, whole and stored, which InnoDB clusters a table without a
 /// primary key on, and which the server then treats as its primary key; InnoDB never clusters on a virtual
 /// generated column. `SHOW INDEX` lists the indexes in the server's order, which puts the primary key first, then
-/// such unique indexes in their order in the table's definition.
-async fn read_identity(
-    conn: &mut Conn,
-    table: &TableRef,
-    virtual_columns: &HashSet<String>,
-) -> Result<(Vec<String>, bool)> {
+/// such unique indexes in their order in the table's definition. A table without one has its first visible B-tree
+/// index whose leading column is a whole column read in ranges of that column instead, if it has one.
+async fn read_identity(conn: &mut Conn, table: &TableRef, virtual_columns: &HashSet<String>) -> Result<Identity> {
     let query = format!("SHOW INDEX FROM {}", quote_table_name(table));
     let rows = query_rows(conn, &query).await?;
     // each index's columns, in the order the server lists them, with whether each can identify a row
     let mut indexes: Vec<(String, Vec<(String, bool)>)> = Vec::new();
+    let mut ranged = None;
     for row in &rows {
         let index = required(row, 2, &query)?;
         let unique = required(row, 1, &query)? == "0";
@@ -537,25 +498,35 @@ async fn read_identity(
         let not_null = required(row, 9, &query)?.is_empty();
         let whole = text(row, 7, &query)?.is_none() && text(row, 14, &query)?.is_none();
         let stored = column.as_ref().is_some_and(|column| !virtual_columns.contains(column));
-        // a primary key identifies a row whatever its columns, a prefix of one included, and InnoDB clusters on it
-        let column_identifies =
-            identify_index_column(&index, unique, not_null, whole, Some(stored)) == IdentityCandidate::Usable;
-        let column = (column.unwrap_or_default(), column_identifies);
+        // a range of a full-text or spatial index's values is no range of rows, and an invisible index cannot be
+        // named in a query
+        let rangeable = required(row, 3, &query)? == "1"
+            && required(row, 10, &query)? == "BTREE"
+            && required(row, 13, &query)? == "YES"
+            && whole;
+        if let (true, None, Some(column)) = (rangeable, &ranged, &column) {
+            ranged = Some((index.clone(), column.clone()));
+        }
+        let column = (
+            column.unwrap_or_default(),
+            identifies_row(&index, unique, not_null, whole, stored),
+        );
         match indexes.last_mut() {
             Some((name, columns)) if *name == index => columns.push(column),
             _ => indexes.push((index, vec![column])),
         }
     }
-    indexes
+    let key = indexes
         .into_iter()
-        .find(|(_, columns)| columns.iter().all(|(_, identifies)| *identifies))
-        .map(|(index, columns)| (columns.into_iter().map(|(name, _)| name).collect(), index == "PRIMARY"))
-        .ok_or_else(|| {
-            Error::Core(CoreError::NoRowIdentity {
-                table: table.to_string(),
-                identity: IDENTITY.to_owned(),
-            })
-        })
+        .find(|(_, columns)| columns.iter().all(|(_, identifies)| *identifies));
+    Ok(match (key, ranged) {
+        (Some((index, columns)), _) => Identity::Key {
+            columns: columns.into_iter().map(|(name, _)| name).collect(),
+            primary_key: index == "PRIMARY",
+        },
+        (None, Some((name, column))) => Identity::Index { name, column },
+        (None, None) => Identity::None,
+    })
 }
 
 /// Every requested table's relation, keyed by table.

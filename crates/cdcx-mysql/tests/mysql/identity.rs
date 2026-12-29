@@ -1,9 +1,8 @@
 //! a table's row identity: its primary key, or the unique index InnoDB clusters a table without one on
 
-use cdcx_core::{SnapshotPlanOptions, TableRef};
-use cdcx_mysql::{PlanOptions, PositionKind, plan_snapshot};
+use cdcx_mysql::PositionKind;
 
-use crate::fixture::{DATABASE, Fixture, all, identity, rows};
+use crate::fixture::{Fixture, all, identity, rows};
 
 #[tokio::test]
 async fn reads_a_table_without_a_primary_key_by_the_unique_index_innodb_clusters_it_on() {
@@ -95,7 +94,7 @@ async fn reads_a_primary_key_on_a_column_prefix_and_skips_a_unique_index_on_a_vi
 }
 
 #[tokio::test]
-async fn fails_on_rows_written_before_a_change_of_the_row_identity_and_reads_across_other_index_changes() {
+async fn reads_rows_written_before_a_change_of_the_row_identity_without_one_and_reads_across_other_index_changes() {
     let f = Fixture::new(&[
         "CREATE TABLE swapped (id int PRIMARY KEY, code int NOT NULL)",
         "CREATE TABLE indexed (id int PRIMARY KEY, x int, KEY kx (x))",
@@ -103,47 +102,70 @@ async fn fails_on_rows_written_before_a_change_of_the_row_identity_and_reads_acr
     .await;
     let start = f.position(PositionKind::File).await;
     f.execute("INSERT INTO swapped VALUES (1, 10)").await;
+    f.execute("UPDATE swapped SET code = 11").await;
     f.execute("ALTER TABLE swapped DROP PRIMARY KEY, ADD PRIMARY KEY (code)")
         .await;
+    f.execute("INSERT INTO swapped VALUES (2, 20)").await;
     f.execute("INSERT INTO indexed VALUES (1, 1)").await;
     f.execute("DROP INDEX kx ON indexed").await;
     f.execute("INSERT INTO indexed VALUES (2, 2)").await;
     let stop = f.position(PositionKind::File).await;
 
-    let err = f.read_err(f.options(&["swapped"], start.clone(), stop.clone())).await;
+    let (swapped, _) = f.read_all(f.options(&["swapped"], start.clone(), stop.clone())).await;
     let (indexed, _) = f.read_all(f.options(&["indexed"], start, stop)).await;
 
-    assert!(
-        err.contains("test.swapped") && err.contains("primary key was added or dropped"),
-        "{err}"
+    // which columns identified a row before the primary key changed is unknown, so those rows carry none, and an
+    // update yields the old row's delete
+    assert_eq!(
+        swapped.iter().map(|batch| identity(batch.batch())).collect::<Vec<_>>(),
+        [Vec::<String>::new(), vec!["code".to_owned()]]
+    );
+    assert_eq!(
+        all(&swapped, &["id", "code", "_cdc_op"]),
+        [
+            "id=1 code=10 _cdc_op=insert",
+            "id=1 code=10 _cdc_op=delete",
+            "id=1 code=11 _cdc_op=update",
+            "id=2 code=20 _cdc_op=insert",
+        ]
     );
     assert_eq!(all(&indexed, &["id"]), ["id=1", "id=2"]);
     assert!(indexed.iter().all(|batch| identity(batch.batch()) == ["id"]));
 }
 
 #[tokio::test]
-async fn fails_on_a_table_whose_unique_indexes_cannot_identify_a_row() {
+async fn reads_a_table_whose_unique_indexes_cannot_identify_a_row_as_rows_without_an_identity() {
     let f = Fixture::new(&[
         "CREATE TABLE keyless (x int, z varchar(40) NOT NULL, KEY plain (z), UNIQUE KEY nullable (x), \
          UNIQUE KEY prefix (z(10)))",
+        "INSERT INTO keyless VALUES (1, 'a'), (NULL, 'b')",
     ])
     .await;
     let start = f.position(PositionKind::File).await;
+    f.execute("INSERT INTO keyless VALUES (NULL, 'c')").await;
+    f.execute("UPDATE keyless SET z = 'd' WHERE z = 'c'").await;
+    f.execute("DELETE FROM keyless WHERE z = 'a'").await;
+    let stop = f.position(PositionKind::File).await;
 
-    let read = f.read_err(f.options(&["keyless"], start.clone(), start)).await;
-    let options = PlanOptions {
-        plan: SnapshotPlanOptions {
-            table: TableRef::new(DATABASE, "keyless"),
-            chunk_rows: 10,
-        },
-        timeouts: Default::default(),
-    };
-    let plan = plan_snapshot(&f.connection, &options).await.unwrap_err().to_string();
+    let (changes, _) = f.read_all(f.options(&["keyless"], start, stop)).await;
+    let snapshot = f.snapshot("keyless", 10).await;
 
-    for err in [read, plan] {
-        assert!(
-            err.contains("test.keyless") && err.contains("no primary key") && err.contains("unique index"),
-            "{err}"
-        );
-    }
+    assert!(changes.iter().all(|batch| identity(batch.batch()).is_empty()));
+    // nothing matches an update to the row it changed, so it yields the old row's delete
+    assert_eq!(
+        all(&changes, &["x", "z", "_cdc_op"]),
+        [
+            "x=NULL z=c _cdc_op=insert",
+            "x=NULL z=c _cdc_op=delete",
+            "x=NULL z=d _cdc_op=update",
+            "x=1 z=a _cdc_op=delete",
+        ]
+    );
+    let mut rows: Vec<String> = snapshot
+        .iter()
+        .flat_map(|batch| rows(batch.batch(), &["x", "z"]))
+        .collect();
+    rows.sort();
+    assert_eq!(rows, ["x=NULL z=b", "x=NULL z=d"]);
+    assert!(snapshot.iter().all(|batch| identity(batch.batch()).is_empty()));
 }

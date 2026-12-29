@@ -13,7 +13,8 @@ use crate::{Error, Result};
 pub(crate) struct Relation {
     pub(crate) table: TableRef,
     pub(crate) columns: Vec<RelationColumn>,
-    /// positions of the row identity's columns: the primary key's, or the unique index's InnoDB clusters on
+    /// positions of the row identity's columns: the primary key's, or the unique index's InnoDB clusters on; none
+    /// for a table without one
     pub(crate) key: Vec<usize>,
     /// whether the row identity is the primary key, rather than a unique index the server uses in its place
     pub(crate) primary_key: bool,
@@ -28,9 +29,10 @@ pub(crate) struct RelationColumn {
 }
 
 impl Relation {
-    /// Whether an update moved the row to another row identity.
-    pub(crate) fn changes_key(&self, old: &[Option<Cell>], new: &[Option<Cell>]) -> bool {
-        self.key.iter().any(|&index| old.get(index) != new.get(index))
+    /// Whether an update yields the old row's delete: it moved the row to another row identity, or the table has
+    /// none that matches the new row to the old.
+    pub(crate) fn moves_row(&self, old: &[Option<Cell>], new: &[Option<Cell>]) -> bool {
+        self.key.is_empty() || self.key.iter().any(|&index| old.get(index) != new.get(index))
     }
 }
 

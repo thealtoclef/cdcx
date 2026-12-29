@@ -318,6 +318,19 @@ impl SpannerReader {
         let position =
             u64::try_from(nanos).map_err(|_| self.malformed(&change, "a commit timestamp before 1970".to_owned()))?;
         for row in &change.mods {
+            // nothing matches an update of a table without a key column to the row it changed, so it yields the
+            // old row's delete, with the old values the stream records
+            if operation == Operation::Update && relation.key.is_empty() {
+                let old = self.decode_row(
+                    &table,
+                    &relation,
+                    &change,
+                    Operation::Delete,
+                    &row.keys,
+                    &row.old_values,
+                )?;
+                self.append(&table, &relation, Operation::Delete, commit_nanos, position, old)?;
+            }
             let values = match operation {
                 Operation::Delete => &row.old_values,
                 _ => &row.new_values,

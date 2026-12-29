@@ -28,8 +28,11 @@
   possible. No lock beyond the share lock any plain read takes, and that only for a short statement or transaction:
   no long-running transaction, no held snapshot, nothing that holds back vacuum or makes DDL wait. Each query is
   bounded (one index range, one page range) and runs on one backend, never a full scan where a range does, never
-  parallel query workers, never an unbounded loop of queries. The CPU and I/O of reading the data is unavoidable;
-  anything beyond it is a defect.
+  parallel query workers, never an unbounded loop of queries. The one exception is rows with nothing to range
+  over (a MySQL table without a key or an index, or one value of a keyless table's index repeated in more rows than
+  a page): they are read in one streamed statement, since reading them so is the only alternative to rejecting
+  them. The CPU and I/O of reading the data is unavoidable; anything beyond it is a
+  defect.
 - **Default source configuration only**: the source database is not ours to configure. Assume each engine's
   defaults, managed services' included, and never require a server setting beyond what CDC itself needs. A richer
   setting the stream shows when it is on may be used when present, never required.
@@ -39,13 +42,17 @@
 - **Fail loudly**: an unknown type, an unparseable DDL statement or a gap in the stream is an error naming what and
   where, never a silent skip or a guessed value. The exception is a source whose types can be added at runtime,
   such as Postgres through its extensions: it reads an unmapped type as its text output tagged `arrow.opaque`.
+  A source configured so its stream carries less than a snapshot reads (some columns, some rows, some operations,
+  only changed values) is a gap too: the read is rejected before it starts, naming the setting, since reading on
+  would lose changes silently. A stream that carries more than a snapshot reads is read, with the extra left out.
 - **Never fail on the source's data**: the rows are not ours to fix, and the caller often cannot change them, so a
   value the target type cannot hold (a MySQL zero date, text not valid in its character set) never fails a read.
   A value with a meaning keeps it as closely as Arrow holds it; one with none is NULL; never an invented value.
   The read keeps the row and warns once per table, column and reason with a count. Failing stays for what breaks
-  the stream's meaning (a gap, an unparseable DDL, a lost row identity), where reading on would corrupt the
+  the stream's meaning (a gap, an unparseable DDL, columns that cannot be named), where reading on would corrupt the
   destination. A remedy in docs or messages is the caller's own action (a new snapshot, a merge, a retry), never
-  a change to the source's data, schema or settings.
+  a change to the source's data, schema or settings. A table without a key is read too, as rows without an
+  identity the caller appends.
 - **Deterministic**: the same stream between the same positions yields the same batches.
 - **Generic**: never name an adopting organisation, its repos or its code anywhere in the project.
 

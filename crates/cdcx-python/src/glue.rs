@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use cdcx::{BatchStream, ChangeBatch, DiscoveredTable, SnapshotChunk, SnapshotPartition, SnapshotTimeouts, TableRef};
+use cdcx::{
+    BatchStream, ChangeBatch, ChunkSplit, DiscoveredTable, SnapshotChunk, SnapshotPartition, SnapshotTimeouts, TableRef,
+};
 use pyo3::prelude::*;
 use pyo3_arrow::PyRecordBatch;
 
@@ -93,6 +95,51 @@ pub(crate) struct Partition {
     bound: String,
 }
 
+/// What a chunk's bounds range over, as a dict: `kind` is `identity`, `index`, `pages` or `table`; `index` names the
+/// index of an `index` split and `storage` the storage of a `pages` one.
+#[derive(IntoPyObject, FromPyObject)]
+pub(crate) struct Split {
+    #[pyo3(item)]
+    kind: String,
+    #[pyo3(item)]
+    index: Option<String>,
+    #[pyo3(item)]
+    storage: Option<String>,
+}
+
+impl From<ChunkSplit> for Split {
+    fn from(split: ChunkSplit) -> Self {
+        let (kind, index, storage) = match split {
+            ChunkSplit::Identity => ("identity", None, None),
+            ChunkSplit::Index { name } => ("index", Some(name), None),
+            ChunkSplit::Pages { storage } => ("pages", None, Some(storage)),
+            ChunkSplit::Table => ("table", None, None),
+        };
+        Self {
+            kind: kind.to_owned(),
+            index,
+            storage,
+        }
+    }
+}
+
+impl TryFrom<Split> for ChunkSplit {
+    type Error = PyErr;
+
+    fn try_from(split: Split) -> PyResult<Self> {
+        match (split.kind.as_str(), split.index, split.storage) {
+            ("identity", None, None) => Ok(Self::Identity),
+            ("index", Some(name), None) => Ok(Self::Index { name }),
+            ("pages", None, Some(storage)) => Ok(Self::Pages { storage }),
+            ("table", None, None) => Ok(Self::Table),
+            (kind, index, storage) => Err(CdcxError::new_err(format!(
+                "Chunk split must be identity, index with its index, pages with its storage, or table, got {kind} \
+                 with index {index:?} and storage {storage:?}"
+            ))),
+        }
+    }
+}
+
 #[derive(IntoPyObject)]
 pub(crate) struct Chunk {
     table: (String, String),
@@ -101,6 +148,7 @@ pub(crate) struct Chunk {
     key_types: Vec<String>,
     start: Option<Vec<Option<String>>>,
     end: Option<Vec<Option<String>>>,
+    split: Split,
 }
 
 impl From<SnapshotChunk> for Chunk {
@@ -115,6 +163,7 @@ impl From<SnapshotChunk> for Chunk {
             key_types: chunk.key_types,
             start: chunk.start,
             end: chunk.end,
+            split: chunk.split.into(),
         }
     }
 }
@@ -134,6 +183,8 @@ pub(crate) struct ChunkArgument {
     start: Option<Vec<Option<String>>>,
     #[pyo3(item)]
     end: Option<Vec<Option<String>>>,
+    #[pyo3(item)]
+    split: Split,
 }
 
 impl TryFrom<ChunkArgument> for SnapshotChunk {
@@ -156,6 +207,7 @@ impl TryFrom<ChunkArgument> for SnapshotChunk {
             key_types: chunk.key_types,
             start: chunk.start,
             end: chunk.end,
+            split: chunk.split.try_into()?,
         })
     }
 }

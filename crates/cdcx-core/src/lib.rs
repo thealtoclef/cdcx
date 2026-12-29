@@ -27,7 +27,8 @@ pub use error::{Error, Result};
 pub use position::Position;
 pub use relations::{DiscoveredTable, RelationMap};
 pub use snapshot::{
-    KeyColumn, Page, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource, SnapshotTimeouts,
-    check_chunk_key, check_chunk_partition, count_partitions, plan_snapshot, require_key_values, size_next_page,
+    ChunkSplit, KeyColumn, Page, PageCount, SnapshotChunk, SnapshotPartition, SnapshotPlanOptions, SnapshotSource,
+    SnapshotTimeouts, SplitBasis, check_chunk_partition, check_chunk_split, count_partitions, plan_snapshot,
+    require_key_values, require_page_bound, size_next_page,
 };
 pub use types::ColumnType;

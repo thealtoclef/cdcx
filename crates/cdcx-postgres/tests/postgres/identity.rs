@@ -1,7 +1,7 @@
-use cdcx_core::BatchStream;
+use cdcx_core::{BatchStream, ChunkSplit};
 use cdcx_postgres::PostgresReader;
 
-use crate::fixture::{Fixture, identity, rows};
+use crate::fixture::{Fixture, all, identity, rows};
 
 #[tokio::test]
 async fn reads_whole_old_rows_when_a_full_identity_update_changes_the_key_and_a_delete_removes_it() {
@@ -148,47 +148,121 @@ async fn leaves_the_included_columns_of_a_covering_primary_key_out_of_the_row_id
 }
 
 #[tokio::test]
-async fn fails_at_a_relation_message_that_flags_no_key_naming_where_to_read_from() {
+async fn reads_changes_written_while_a_table_had_no_primary_key_without_an_identity() {
     let f = Fixture::new("unkeyed", &["CREATE TABLE unkeyed (id int PRIMARY KEY, label text)"]).await;
     f.publish(&["unkeyed"]).await;
     let start = f.position().await;
     f.execute("ALTER TABLE unkeyed DROP CONSTRAINT unkeyed_pkey; INSERT INTO unkeyed VALUES (1, 'a')")
         .await;
     f.execute("ALTER TABLE unkeyed ADD PRIMARY KEY (id)").await;
+    f.execute("INSERT INTO unkeyed VALUES (2, 'b')").await;
     let stop = f.position().await;
 
-    let err = f.read_err(f.options(&["unkeyed"], start, stop)).await;
+    let (batches, _) = f.read_all(f.options(&["unkeyed"], start, stop)).await;
 
-    assert!(
-        err.contains("public.unkeyed") && err.contains("flags no row identity column") && err.contains("new snapshot"),
-        "{err}"
+    assert_eq!(
+        batches.iter().map(|batch| identity(batch.batch())).collect::<Vec<_>>(),
+        [Vec::<String>::new(), vec!["id".to_owned()]]
     );
+    assert_eq!(all(&batches, &["id", "label"]), ["id=1 label=a", "id=2 label=b"]);
 }
 
 #[tokio::test]
-async fn fails_on_a_table_without_a_primary_key() {
-    // its changes cannot be merged, under any replica identity
+async fn reads_a_table_without_a_primary_key_as_rows_without_an_identity() {
+    // a full identity logs the old row an update or a delete removes; a default one, only inserts
     let f = Fixture::new(
         "keyless",
         &[
             "CREATE TABLE keyless (id int, label text)",
             "ALTER TABLE keyless REPLICA IDENTITY FULL",
+            "CREATE TABLE keyless_default (id int)",
+            "INSERT INTO keyless VALUES (0, 'old')",
         ],
     )
     .await;
-    f.publish(&["keyless"]).await;
-    let position = f.position().await;
+    f.publish(&["keyless", "keyless_default"]).await;
+    let start = f.position().await;
+    f.execute("INSERT INTO keyless VALUES (1, 'a'), (1, 'a')").await;
+    f.execute("UPDATE keyless SET label = 'b' WHERE id = 0").await;
+    f.execute("DELETE FROM keyless WHERE id = 1").await;
+    f.execute("INSERT INTO keyless_default VALUES (7)").await;
+    let stop = f.position().await;
 
-    let err = f.read_err(f.options(&["keyless"], position, position)).await;
+    let (changes, _) = f
+        .read_all(f.options(&["keyless", "keyless_default"], start, stop))
+        .await;
+    let snapshot = f.snapshot("keyless", 10).await;
 
-    assert!(
-        err.contains("public.keyless") && err.contains("no primary key"),
-        "{err}"
+    assert!(changes.iter().all(|batch| identity(batch.batch()).is_empty()));
+    // nothing matches an update to the row it changed, so it yields the old row's delete
+    assert_eq!(
+        all(&changes, &["id", "_cdc_op"]),
+        [
+            "id=1 _cdc_op=insert",
+            "id=1 _cdc_op=insert",
+            "id=0 _cdc_op=delete",
+            "id=0 _cdc_op=update",
+            "id=1 _cdc_op=delete",
+            "id=1 _cdc_op=delete",
+            "id=7 _cdc_op=insert",
+        ]
     );
+    assert_eq!(all(&snapshot, &["id", "label"]), ["id=0 label=b"]);
+    assert!(snapshot.iter().all(|batch| identity(batch.batch()).is_empty()));
 }
 
 #[tokio::test]
-async fn fails_on_a_full_identity_table_whose_primary_key_was_dropped_after_the_read_started() {
+async fn reads_a_table_whose_primary_key_holds_a_generated_column_without_an_identity() {
+    // pgoutput leaves a generated column out of a row, a key's included, so the key it logs is only part of it
+    let f = Fixture::new(
+        "generated_key",
+        &[
+            "CREATE TABLE generated_key (part int, code int NOT NULL, label text, \
+             twice int GENERATED ALWAYS AS (code * 2) STORED, PRIMARY KEY (part, twice))",
+            "INSERT INTO generated_key (part, code, label) VALUES (1, 1, 'a'), (1, 2, 'b')",
+        ],
+    )
+    .await;
+    f.publish(&["generated_key"]).await;
+    let chunks = f.plan("generated_key", 1).await;
+    let snapshot = f.snapshot("generated_key", 10).await;
+    // Postgres 18 refuses an update or a delete of such a table unless its publication publishes generated
+    // columns; before 18 it logs the key without them
+    let logs_partial_keys = f.server_version().await < 180_000;
+    let start = f.position().await;
+    f.execute("INSERT INTO generated_key (part, code, label) VALUES (2, 1, 'd')")
+        .await;
+    if logs_partial_keys {
+        f.execute("UPDATE generated_key SET label = 'c' WHERE part = 1 AND code = 1")
+            .await;
+        f.execute("UPDATE generated_key SET code = 3 WHERE code = 2").await;
+    }
+    let stop = f.position().await;
+
+    let (changes, _) = f.read_all(f.options(&["generated_key"], start, stop)).await;
+
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.key.is_empty() && matches!(chunk.split, ChunkSplit::Pages { .. })),
+        "{chunks:?}"
+    );
+    assert_eq!(all(&snapshot, &["part", "code", "label"]).len(), 2);
+    assert!(snapshot.iter().all(|batch| identity(batch.batch()).is_empty()));
+    assert!(changes.iter().all(|batch| identity(batch.batch()).is_empty()));
+    let mut expected = vec!["part=2 code=1 label=d _cdc_op=insert"];
+    if logs_partial_keys {
+        expected.extend([
+            "part=1 code=1 label=c _cdc_op=update",
+            "part=1 code=NULL label=NULL _cdc_op=delete",
+            "part=1 code=3 label=b _cdc_op=update",
+        ]);
+    }
+    assert_eq!(all(&changes, &["part", "code", "label", "_cdc_op"]), expected);
+}
+
+#[tokio::test]
+async fn reads_a_full_identity_table_whose_primary_key_was_dropped_after_the_read_started_without_an_identity() {
     let f = Fixture::new(
         "key_dropped",
         &[
@@ -207,33 +281,38 @@ async fn fails_on_a_full_identity_table_whose_primary_key_was_dropped_after_the_
     f.execute("ALTER TABLE key_dropped DROP CONSTRAINT key_dropped_pkey")
         .await;
 
-    let err = reader.next_batch().await.unwrap_err().to_string();
+    let batch = reader.next_batch().await.unwrap().unwrap();
 
-    assert!(
-        err.contains("public.key_dropped") && err.contains("no primary key"),
-        "{err}"
-    );
+    assert!(identity(batch.batch()).is_empty());
+    assert_eq!(rows(batch.batch(), &["id"]), ["id=1"]);
 }
 
 #[tokio::test]
-async fn fails_on_a_replica_identity_index_that_is_not_the_primary_key() {
+async fn reads_a_table_by_its_replica_identity_index_where_it_is_not_the_primary_key() {
+    // the index is what an update or a delete logs of the old row, so it identifies the row in both reads
     let f = Fixture::new(
         "by_index",
         &[
             "CREATE TABLE by_index (id int PRIMARY KEY, code int NOT NULL)",
             "CREATE UNIQUE INDEX by_index_code ON by_index (code)",
             "ALTER TABLE by_index REPLICA IDENTITY USING INDEX by_index_code",
+            "INSERT INTO by_index VALUES (1, 10)",
         ],
     )
     .await;
     f.publish(&["by_index"]).await;
-    let position = f.position().await;
+    let chunks = f.plan("by_index", 1).await;
+    let start = f.position().await;
+    f.execute("UPDATE by_index SET code = 11").await;
+    let stop = f.position().await;
 
-    let err = f.read_err(f.options(&["by_index"], position, position)).await;
+    let (changes, _) = f.read_all(f.options(&["by_index"], start, stop)).await;
 
-    assert!(
-        err.contains("public.by_index") && err.contains("by_index_code"),
-        "{err}"
+    assert!(chunks.iter().all(|chunk| chunk.key == ["code"]), "{chunks:?}");
+    assert!(changes.iter().all(|batch| identity(batch.batch()) == ["code"]));
+    assert_eq!(
+        all(&changes, &["code", "_cdc_op"]),
+        ["code=10 _cdc_op=delete", "code=11 _cdc_op=update"]
     );
 }
 
@@ -264,7 +343,7 @@ async fn reads_a_replica_identity_index_on_the_primary_key() {
 }
 
 #[tokio::test]
-async fn fails_naming_the_key_column_renamed_after_changes_of_a_full_identity_table() {
+async fn reads_changes_of_a_full_identity_table_before_its_key_column_was_renamed_without_an_identity() {
     let f = Fixture::new(
         "full_renamed",
         &[
@@ -280,10 +359,15 @@ async fn fails_naming_the_key_column_renamed_after_changes_of_a_full_identity_ta
     f.execute("ALTER TABLE full_renamed RENAME COLUMN id TO order_id").await;
     let stop = f.position().await;
 
-    let err = f.read_err(f.options(&["full_renamed"], start, stop)).await;
+    let (batches, _) = f.read_all(f.options(&["full_renamed"], start, stop)).await;
 
-    // the stream's rows name the key `id`, the catalog `order_id`; a guessed key could miss a key change
-    assert!(err.contains("id") && err.contains("public.full_renamed"), "{err}");
+    // the stream's rows name the key `id`, the catalog `order_id`: which columns identified the row then is unknown,
+    // and a guessed key could miss a key change
+    assert!(batches.iter().all(|batch| identity(batch.batch()).is_empty()));
+    assert_eq!(
+        all(&batches, &["id", "label", "_cdc_op"]),
+        ["id=1 label=a _cdc_op=delete", "id=1 label=b _cdc_op=update"]
+    );
 }
 
 #[tokio::test]

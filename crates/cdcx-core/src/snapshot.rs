@@ -1,7 +1,9 @@
 //! Snapshots by row identity ranges, the same way for every source.
 //!
 //! A snapshot is split into chunks by ranges of the table's row identity: its primary key, or the unique index its
-//! source uses in its place, its key for short. Planning steps through the key's index
+//! source uses in its place, its key for short. A table without one is split by what its source offers instead
+//! ([`SplitBasis`]): ranges of an index's leading column, ranges of its pages, or, with nothing to split it by,
+//! one statement over the whole table. Planning steps through the key's index
 //! one chunk at a time, so each query reads at most one chunk's index entries, and each chunk is read later in
 //! its own short transaction: nothing is held on the source between queries. A chunk is a plain value; the caller
 //! reads chunks in any order, on any number of connections, keeps which are done, and merges rows on the primary
@@ -36,6 +38,84 @@ pub struct SnapshotChunk {
     /// key the read stops before, in the same form; `None` reads to the highest key, including keys added since
     /// planning
     pub end: Option<Vec<Option<String>>>,
+    /// what `key`, `start` and `end` range over
+    pub split: ChunkSplit,
+}
+
+impl SnapshotChunk {
+    /// The columns the chunk's bounds range over, with their types.
+    pub fn key_columns(&self) -> Vec<KeyColumn> {
+        self.key
+            .iter()
+            .zip(&self.key_types)
+            .map(|(name, sql_type)| KeyColumn {
+                name: name.clone(),
+                sql_type: sql_type.clone(),
+            })
+            .collect()
+    }
+}
+
+/// What a chunk's bounds range over.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChunkSplit {
+    /// the row identity's columns, which `key` names
+    Identity,
+    /// the leading column of the index `name`, which `key` names, in a table without a row identity: its values
+    /// repeat, so a bound is a value whose rows all belong to the chunk it starts, and the chunk open at its start
+    /// reads the column's NULLs too
+    Index { name: String },
+    /// the pages of a table without a row identity, as page numbers, while its storage is `storage`: a table
+    /// rewritten since (`VACUUM FULL`, `CLUSTER`) holds its rows on other pages
+    Pages { storage: String },
+    /// nothing: a table with neither a row identity nor anything to split it by is read in one statement
+    Table,
+}
+
+/// How a table's snapshot is split, as its source answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitBasis {
+    /// ranges of the row identity's columns, in key order
+    Identity(Vec<KeyColumn>),
+    /// ranges of the leading column of an index that does not identify a row
+    Index { name: String, column: KeyColumn },
+    /// ranges of the table's pages, while its storage is `storage`
+    Pages { storage: String },
+    /// the whole table, or partition, in one statement
+    Table,
+}
+
+impl SplitBasis {
+    /// What chunks planned on this basis range over.
+    fn chunk_split(&self) -> ChunkSplit {
+        match self {
+            Self::Identity(_) => ChunkSplit::Identity,
+            Self::Index { name, .. } => ChunkSplit::Index { name: name.clone() },
+            Self::Pages { storage } => ChunkSplit::Pages {
+                storage: storage.clone(),
+            },
+            Self::Table => ChunkSplit::Table,
+        }
+    }
+
+    /// The columns chunks planned on this basis bound.
+    pub fn key(&self) -> &[KeyColumn] {
+        match self {
+            Self::Identity(key) => key,
+            Self::Index { column, .. } => std::slice::from_ref(column),
+            Self::Pages { .. } | Self::Table => &[],
+        }
+    }
+}
+
+/// How many pages a table or partition holds, and how many rows a count of its first pages found, which sizes its
+/// chunks of pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageCount {
+    pub pages: u64,
+    pub sampled_pages: u64,
+    pub sampled_rows: u64,
 }
 
 /// A partition of a table: one of the parts that already split its rows, which a snapshot splits apart.
@@ -76,9 +156,9 @@ pub struct KeyColumn {
 pub trait SnapshotSource {
     type Error: From<Error>;
 
-    /// The table's row identity columns, in key order: its primary key, or the unique index its source uses in its
-    /// place. A table without one fails, naming what its source would accept.
-    fn read_key(&mut self, table: &TableRef) -> impl Future<Output = Result<Vec<KeyColumn>, Self::Error>> + Send;
+    /// How the table's rows are split: by its row identity's columns, in key order, or, for a table without one,
+    /// by what its source offers.
+    fn read_split(&mut self, table: &TableRef) -> impl Future<Output = Result<SplitBasis, Self::Error>> + Send;
 
     /// The partitions that hold the table's rows, each read apart; none for a table that is not partitioned.
     fn read_partitions(
@@ -87,7 +167,9 @@ pub trait SnapshotSource {
     ) -> impl Future<Output = Result<Vec<SnapshotPartition>, Self::Error>> + Send;
 
     /// The key `rows` rows after `start` in key order, `start` included, each value in text form or `None` for
-    /// NULL, within `partition` when the table has partitions; `None` when fewer remain.
+    /// NULL, within `partition` when the table has partitions; `None` when fewer remain. When `distinct`, the key
+    /// is an index's leading column whose values repeat, and the bound is greater than `start`: the first value
+    /// after the one `rows` rows on, when that one is `start` itself.
     fn read_bound(
         &mut self,
         table: &TableRef,
@@ -95,7 +177,16 @@ pub trait SnapshotSource {
         key: &[KeyColumn],
         start: Option<&[Option<String>]>,
         rows: u64,
+        distinct: bool,
     ) -> impl Future<Output = Result<Option<Vec<Option<String>>>, Self::Error>> + Send;
+
+    /// The pages of the table, or of `partition`, for a source that splits a table without a row identity by its
+    /// pages.
+    fn read_pages(
+        &mut self,
+        table: &TableRef,
+        partition: Option<&str>,
+    ) -> impl Future<Output = Result<PageCount, Self::Error>> + Send;
 }
 
 /// Splits a table's snapshot into chunks of about `chunk_rows` rows each. A partitioned table's partitions already
@@ -110,8 +201,10 @@ pub async fn plan_snapshot<S: SnapshotSource>(
     if options.chunk_rows == 0 {
         return Err(Error::InvalidChunkRows.into());
     }
-    let key = source.read_key(&options.table).await?;
-    if key.is_empty() {
+    let basis = source.read_split(&options.table).await?;
+    if let SplitBasis::Identity(key) = &basis
+        && key.is_empty()
+    {
         return Err(Error::NoRowIdentity {
             table: options.table.to_string(),
             identity: "row identity columns".to_owned(),
@@ -123,32 +216,66 @@ pub async fn plan_snapshot<S: SnapshotSource>(
         true => vec![None],
         false => partitions.into_iter().map(Some).collect(),
     };
+    let key = basis.key();
+    let chunk = |partition: &Option<SnapshotPartition>, start, end| SnapshotChunk {
+        table: options.table.clone(),
+        partition: partition.clone(),
+        key: key.iter().map(|column| column.name.clone()).collect(),
+        key_types: key.iter().map(|column| column.sql_type.clone()).collect(),
+        start,
+        end,
+        split: basis.chunk_split(),
+    };
     let mut chunks = Vec::new();
-    for partition in partitions {
-        let mut start: Option<Vec<Option<String>>> = None;
-        loop {
-            let end = source
-                .read_bound(
-                    &options.table,
-                    partition.as_ref().map(|partition| partition.name.as_str()),
-                    &key,
-                    start.as_deref(),
-                    options.chunk_rows,
-                )
-                .await?;
-            let done = end.is_none();
-            chunks.push(SnapshotChunk {
-                table: options.table.clone(),
-                partition: partition.clone(),
-                key: key.iter().map(|column| column.name.clone()).collect(),
-                key_types: key.iter().map(|column| column.sql_type.clone()).collect(),
-                start: start.take(),
-                end: end.clone(),
-            });
-            if done {
-                break;
+    for partition in &partitions {
+        let partition_name = partition.as_ref().map(|partition| partition.name.as_str());
+        match &basis {
+            SplitBasis::Table => chunks.push(chunk(partition, None, None)),
+            SplitBasis::Pages { .. } => {
+                let count = source.read_pages(&options.table, partition_name).await?;
+                // rows per page from the sampled pages, at least one page per chunk
+                let per_chunk = (u128::from(options.chunk_rows) * u128::from(count.sampled_pages.max(1))
+                    / u128::from(count.sampled_rows.max(1)))
+                .clamp(1, u128::from(u64::MAX));
+                let per_chunk = u64::try_from(per_chunk).unwrap_or(u64::MAX);
+                let mut start = 0u64;
+                loop {
+                    let end = start.saturating_add(per_chunk);
+                    // the last chunk is open, so pages added since planning are read
+                    let done = end >= count.pages;
+                    chunks.push(chunk(
+                        partition,
+                        (start > 0).then(|| vec![Some(start.to_string())]),
+                        (!done).then(|| vec![Some(end.to_string())]),
+                    ));
+                    if done {
+                        break;
+                    }
+                    start = end;
+                }
             }
-            start = end;
+            SplitBasis::Identity(_) | SplitBasis::Index { .. } => {
+                let distinct = matches!(basis, SplitBasis::Index { .. });
+                let mut start: Option<Vec<Option<String>>> = None;
+                loop {
+                    let end = source
+                        .read_bound(
+                            &options.table,
+                            partition_name,
+                            key,
+                            start.as_deref(),
+                            options.chunk_rows,
+                            distinct,
+                        )
+                        .await?;
+                    let done = end.is_none();
+                    chunks.push(chunk(partition, start.take(), end.clone()));
+                    if done {
+                        break;
+                    }
+                    start = end;
+                }
+            }
         }
     }
     Ok(chunks)
@@ -186,24 +313,49 @@ pub fn require_key_values(
         .map(Some)
 }
 
-/// A chunk's bounds hold only for the key it was planned on: a key whose columns or types changed since is an
-/// error, never a read of the wrong range.
-pub fn check_chunk_key(chunk: &SnapshotChunk, current: &[KeyColumn]) -> Result<(), Error> {
-    let current: Vec<String> = current
-        .iter()
-        .map(|column| format!("{} {}", column.name, column.sql_type))
-        .collect();
-    let planned: Vec<String> = chunk
+/// A bound of a chunk of pages: the page number it holds, as planning wrote it.
+pub fn require_page_bound(table: &TableRef, bound: Option<&[Option<String>]>) -> Result<Option<u64>, Error> {
+    let Some(bound) = bound else {
+        return Ok(None);
+    };
+    match bound {
+        [Some(page)] => page.parse().map(Some).ok(),
+        _ => None,
+    }
+    .ok_or_else(|| Error::InvalidPageBound {
+        table: table.to_string(),
+        bound: format!("{bound:?}"),
+    })
+}
+
+/// A chunk's bounds hold only for what it was planned on: a key whose columns or types changed since, another
+/// index, a table rewritten onto other pages, or a table that gained or lost its row identity, is an error, never a
+/// read of the wrong range.
+pub fn check_chunk_split(chunk: &SnapshotChunk, current: &SplitBasis) -> Result<(), Error> {
+    let describe = |split: &ChunkSplit, key: Vec<String>| match split {
+        ChunkSplit::Identity => key.join(", "),
+        ChunkSplit::Index { name } => format!("index {name} on {}", key.join(", ")),
+        ChunkSplit::Pages { storage } => format!("pages of storage {storage}"),
+        ChunkSplit::Table => "the whole table".to_owned(),
+    };
+    let columns = |key: &[KeyColumn]| -> Vec<String> {
+        key.iter()
+            .map(|column| format!("{} {}", column.name, column.sql_type))
+            .collect()
+    };
+    let current = describe(&current.chunk_split(), columns(current.key()));
+    let planned_key: Vec<String> = chunk
         .key
         .iter()
         .zip(&chunk.key_types)
         .map(|(name, sql_type)| format!("{name} {sql_type}"))
         .collect();
+    let planned = describe(&chunk.split, planned_key);
     if current != planned || chunk.key.len() != chunk.key_types.len() {
         return Err(Error::SnapshotKeyChanged {
             table: chunk.table.to_string(),
-            planned: planned.join(", "),
-            current: current.join(", "),
+            planned,
+            current,
         });
     }
     Ok(())
@@ -264,6 +416,10 @@ mod tests {
     struct Keys {
         rows: u64,
         key: Vec<KeyColumn>,
+        /// what a table without a row identity splits by; `None` splits by `key`
+        keyless: Option<SplitBasis>,
+        /// whether each bound read asked for distinct values
+        distinct: Vec<bool>,
         /// partitions that each hold the keys 1 to `rows`; none for a table that is not partitioned
         partitions: Vec<SnapshotPartition>,
     }
@@ -277,6 +433,8 @@ mod tests {
                     sql_type: "integer".to_owned(),
                 }],
                 partitions: Vec::new(),
+                keyless: None,
+                distinct: Vec::new(),
             }
         }
     }
@@ -284,8 +442,11 @@ mod tests {
     impl SnapshotSource for Keys {
         type Error = Error;
 
-        async fn read_key(&mut self, _: &TableRef) -> Result<Vec<KeyColumn>, Error> {
-            Ok(self.key.clone())
+        async fn read_split(&mut self, _: &TableRef) -> Result<SplitBasis, Error> {
+            Ok(self
+                .keyless
+                .clone()
+                .unwrap_or_else(|| SplitBasis::Identity(self.key.clone())))
         }
 
         async fn read_partitions(&mut self, _: &TableRef) -> Result<Vec<SnapshotPartition>, Error> {
@@ -299,12 +460,23 @@ mod tests {
             _: &[KeyColumn],
             start: Option<&[Option<String>]>,
             rows: u64,
+            distinct: bool,
         ) -> Result<Option<Vec<Option<String>>>, Error> {
             assert_eq!(partition.is_some(), !self.partitions.is_empty());
+            self.distinct.push(distinct);
             let start: u64 = start.map_or(1, |start| start[0].as_deref().unwrap().parse().unwrap());
 
             let bound = start + rows;
             Ok((bound <= self.rows).then(|| vec![Some(bound.to_string())]))
+        }
+
+        /// `rows` rows, two to a page, of which the first four pages were counted
+        async fn read_pages(&mut self, _: &TableRef, _: Option<&str>) -> Result<PageCount, Error> {
+            Ok(PageCount {
+                pages: self.rows.div_ceil(2),
+                sampled_pages: 4,
+                sampled_rows: 8,
+            })
         }
     }
 
@@ -430,7 +602,62 @@ mod tests {
     }
 
     #[test]
-    fn fails_on_a_table_without_a_primary_key() {
+    fn plans_ranges_of_an_index_s_distinct_values_for_a_table_without_a_row_identity() {
+        let mut source = Keys::new(5);
+        source.keyless = Some(SplitBasis::Index {
+            name: "by_day".to_owned(),
+            column: KeyColumn {
+                name: "day".to_owned(),
+                sql_type: "date".to_owned(),
+            },
+        });
+
+        let chunks = plan(&mut source, 2).unwrap();
+
+        assert_eq!(bounds(&chunks).len(), 3);
+        assert!(source.distinct.iter().all(|&distinct| distinct));
+        assert!(chunks.iter().all(|chunk| chunk.key == ["day"]
+            && chunk.split
+                == ChunkSplit::Index {
+                    name: "by_day".to_owned()
+                }));
+    }
+
+    #[test]
+    fn plans_ranges_of_pages_sized_by_the_rows_counted_on_the_first_pages() {
+        let mut source = Keys::new(10);
+        source.keyless = Some(SplitBasis::Pages {
+            storage: "16384".to_owned(),
+        });
+
+        let chunks = plan(&mut source, 4).unwrap();
+
+        // ten rows on five pages, two to a page: four rows are two pages, and the last chunk is open
+        assert_eq!(
+            bounds(&chunks),
+            [
+                (None, Some("2".to_owned())),
+                (Some("2".to_owned()), Some("4".to_owned())),
+                (Some("4".to_owned()), None)
+            ]
+        );
+        assert!(chunks.iter().all(|chunk| chunk.key.is_empty()));
+    }
+
+    #[test]
+    fn plans_one_chunk_per_partition_for_a_table_with_nothing_to_split_it_by() {
+        let mut source = Keys::new(5);
+        source.keyless = Some(SplitBasis::Table);
+        source.partitions = vec![partition("p0", "VALUES LESS THAN (10)"), partition("p1", "MAXVALUE")];
+
+        let chunks = plan(&mut source, 2).unwrap();
+
+        assert_eq!(bounds(&chunks), [(None, None), (None, None)]);
+        assert!(chunks.iter().all(|chunk| chunk.split == ChunkSplit::Table));
+    }
+
+    #[test]
+    fn fails_on_a_row_identity_without_columns() {
         let mut source = Keys::new(5);
         source.key.clear();
 
@@ -438,17 +665,46 @@ mod tests {
     }
 
     #[test]
-    fn fails_on_a_chunk_planned_on_another_key() {
+    fn fails_on_a_chunk_planned_on_another_key_or_split() {
         let chunk = plan(&mut Keys::new(5), 10).unwrap().remove(0);
-        let bigint = [KeyColumn {
+        let bigint = SplitBasis::Identity(vec![KeyColumn {
             name: "id".to_owned(),
             sql_type: "bigint".to_owned(),
-        }];
+        }]);
 
-        let err = check_chunk_key(&chunk, &bigint).unwrap_err().to_string();
+        let err = check_chunk_split(&chunk, &bigint).unwrap_err().to_string();
+        let rewritten = check_chunk_split(
+            &SnapshotChunk {
+                split: ChunkSplit::Pages {
+                    storage: "1".to_owned(),
+                },
+                key: Vec::new(),
+                key_types: Vec::new(),
+                ..chunk.clone()
+            },
+            &SplitBasis::Pages {
+                storage: "2".to_owned(),
+            },
+        );
 
-        assert!(check_chunk_key(&chunk, &Keys::new(0).key).is_ok());
+        assert!(check_chunk_split(&chunk, &SplitBasis::Identity(Keys::new(0).key)).is_ok());
+        assert_eq!(chunk.key_columns(), Keys::new(0).key);
         assert!(err.contains("id integer") && err.contains("id bigint"), "{err}");
+        assert!(rewritten.is_err());
+        assert!(check_chunk_split(&chunk, &SplitBasis::Table).is_err());
+    }
+
+    #[test]
+    fn reads_a_page_bound_as_one_page_number() {
+        let table = TableRef::new("public", "t");
+
+        assert_eq!(
+            require_page_bound(&table, Some(&[Some("12".to_owned())])).unwrap(),
+            Some(12)
+        );
+        assert_eq!(require_page_bound(&table, None).unwrap(), None);
+        assert!(require_page_bound(&table, Some(&[Some("x".to_owned())])).is_err());
+        assert!(require_page_bound(&table, Some(&[None])).is_err());
     }
 
     /// Pages through rows of the given widths, as a snapshot does; the rows copied and the rows kept.

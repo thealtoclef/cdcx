@@ -13,56 +13,19 @@ from conftest import Mysql, assert_parallel_chunks_equal_one_serial_read
 SERVER_ID = 4343
 
 
-def test_discovers_only_usable_identities(my: Mysql) -> None:
+def test_discovers_every_base_table_with_or_without_a_row_identity(my: Mysql) -> None:
     my.sql(
         """CREATE DATABASE `discover'my`;
         CREATE TABLE `discover'my`.plain (id int PRIMARY KEY);
-        CREATE TABLE `discover'my`.composite (a int NOT NULL, b int NOT NULL, UNIQUE (a, b));
         CREATE TABLE `discover'my`.nullable (a int NOT NULL, b int, UNIQUE (a, b));
-        CREATE TABLE `discover'my`.prefixed (v varchar(20) NOT NULL, UNIQUE (v(5)));
-        CREATE TABLE `discover'my`.virtual_key (a int NOT NULL, b int AS (a + 1) VIRTUAL NOT NULL, UNIQUE (b));
-        CREATE TABLE `discover'my`.expression_key (a int NOT NULL, UNIQUE ((a + 1)));
         CREATE TABLE `discover'my`.no_index (id int);
         CREATE VIEW `discover'my`.ignored AS SELECT * FROM `discover'my`.plain;"""
     )
     schema = "discover'my"
+
     tables = dict(mysql.discover_tables(connection=my.connection, schema=schema))
-    assert {table for table, reason in tables.items() if reason is None} == {(schema, "plain"), (schema, "composite")}
-    assert {table for table, reason in tables.items() if reason is not None} == {
-        (schema, "nullable"),
-        (schema, "prefixed"),
-        (schema, "virtual_key"),
-        (schema, "expression_key"),
-        (schema, "no_index"),
-    }
-    assert "unique index" in (tables[schema, "nullable"] or "")
 
-
-def test_discovers_identity_only_when_visible_metadata_is_conclusive(my: Mysql) -> None:
-    my.sql(
-        """CREATE DATABASE discovery_privileges;
-        CREATE USER 'discovery_limited'@'%' IDENTIFIED BY 'discovery-test';
-        CREATE TABLE discovery_privileges.visible_alternative (
-            id int NOT NULL UNIQUE, payload int NOT NULL UNIQUE
-        );
-        CREATE TABLE discovery_privileges.known_missing (id int NOT NULL, payload int, UNIQUE (id, payload));
-        GRANT SELECT (payload) ON discovery_privileges.visible_alternative TO 'discovery_limited'@'%';
-        GRANT SELECT (payload) ON discovery_privileges.known_missing TO 'discovery_limited'@'%';"""
-    )
-    host = my.connection.split("@", 1)[1].rsplit("/", 1)[0]
-    connection = f"mysql://discovery_limited:discovery-test@{host}/discovery_privileges"
-
-    schema = "discovery_privileges"
-    tables = dict(mysql.discover_tables(connection=connection, schema=schema))
-    assert tables[schema, "visible_alternative"] is None
-    assert "unique index" in (tables[schema, "known_missing"] or "")
-
-    my.sql(
-        """CREATE TABLE discovery_privileges.hidden_key (id int NOT NULL UNIQUE, payload int);
-        GRANT SELECT (payload) ON discovery_privileges.hidden_key TO 'discovery_limited'@'%';"""
-    )
-    with pytest.raises(cdcx.CdcxError, match=r"Cannot determine the row identity of discovery_privileges\.hidden_key"):
-        mysql.discover_tables(connection=connection, schema="discovery_privileges")
+    assert tables == {(schema, "plain"): None, (schema, "nullable"): None, (schema, "no_index"): None}
 
 
 def test_reads_changes_as_pyarrow_batches_and_chains_positions(my: Mysql) -> None:
@@ -133,6 +96,24 @@ def test_snapshots_a_table_through_json_stored_chunks(my: Mysql) -> None:
     assert len(chunks) == 3
     assert [i for batch in batches for i in batch.to_pydict()["id"]] == [1, 2, 3, 4, 5]
     assert {op for batch in batches for op in batch.to_pydict()["_cdc_op"]} == {"snapshot"}
+
+
+def test_snapshots_a_table_without_a_row_identity_through_json_stored_chunks(my: Mysql) -> None:
+    my.sql("CREATE TABLE py_heap (id int, grp int, KEY by_grp (grp))")
+    my.sql("INSERT INTO py_heap VALUES (1, 1), (2, 1), (3, 2), (4, NULL), (4, NULL)")
+
+    chunks = mysql.plan_snapshot(connection=my.connection, table=("test", "py_heap"), chunk_rows=2)
+    stored = [json.loads(json.dumps(chunk)) for chunk in chunks]
+    ids = [
+        i
+        for chunk in stored
+        for batch in mysql.snapshot(connection=my.connection, chunk=chunk)
+        for i in batch.to_pydict()["id"]
+    ]
+
+    assert {chunk["split"]["kind"] for chunk in chunks} == {"index"}
+    assert chunks[0]["split"] == {"kind": "index", "index": "by_grp", "storage": None}
+    assert sorted(ids) == [1, 2, 3, 4, 4]
 
 
 def test_snapshots_a_partitioned_table_one_partition_at_a_time(my: Mysql) -> None:

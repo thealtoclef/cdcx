@@ -38,7 +38,7 @@ value encoding:
 A type without a mapping (`STRUCT`, which no column has, a PostgreSQL-dialect annotation, or a type a later Spanner
 adds) fails the read naming the table and column. A timestamp is truncated toward the past to a microsecond, as
 BigQuery reads a Spanner `TIMESTAMP`. A snapshot reads the columns a change record holds: every
-column but the generated ones.
+column but the generated ones outside the primary key, which a change stream always tracks.
 
 ## Consequences
 

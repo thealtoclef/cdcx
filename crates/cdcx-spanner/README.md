@@ -6,8 +6,11 @@ supported.
 
 A table's row identity, the columns a caller merges its rows on and a snapshot splits it by, is its primary key. Each
 batch marks those columns with the Arrow field metadata `cdcx.identity` set to `true`. A table declared with
-`PRIMARY KEY ()` has no key column, and a generated key column is left out of change records, so a read or a
-snapshot of either is rejected.
+`PRIMARY KEY ()`, which holds one row at most, has no key column: its batches mark none, so the caller appends them,
+an update yields a delete of the old row, with the old values the stream records, before the new row, and its
+snapshot is one chunk. A change stream leaves generated columns out of its records, except a primary key's, which it
+always tracks, so a generated key column is read in changes and snapshots alike, and the other generated columns in
+neither.
 
 A read needs a change stream that records whole rows: `value_capture_type` `NEW_ROW` or `NEW_ROW_AND_OLD_VALUES`,
 no `exclude_insert`, `exclude_update` or `exclude_delete`, `partition_mode` unset or
@@ -52,7 +55,7 @@ lost even so, or when the caller has to act.
 |---|---|---|
 | A transaction excluded from change streams (`exclude_txn_from_change_streams`, allowed by `allow_txn_exclusion`) | Nothing | Take a new snapshot of a table such a transaction changed |
 | A row deleted by a TTL policy, with the stream's `exclude_ttl_deletes` set | Nothing: the delete is left out, as the option asks | Nothing, if the destination keeps expired rows; otherwise leave the option off, and TTL deletes arrive as deletes |
-| A column added with a `DEFAULT`, or a generated column, whose values Spanner fills in for existing rows | Nothing for the existing rows; a generated column is never in a change record, so cdcx leaves it out of snapshots too | Take a new snapshot of the table after adding a column with a default |
+| A column added with a `DEFAULT`, or a generated column, whose values Spanner fills in for existing rows | Nothing for the existing rows; a generated column outside the primary key is never in a change record, so cdcx leaves it out of snapshots too | Take a new snapshot of the table after adding a column with a default |
 | A table renamed after the read's start, requested by its new name | Its changes before the rename, under the old name, which the read does not request, so it skips them | Take a new snapshot after a rename and read from the position it started at |
 | A snapshot chunk loaded after changes that followed it, such as a delete | The chunk brings back a row the delete removed | Load every snapshot chunk before the changes read from the snapshot's start position, and merge on the primary key ordered by `_cdc_position` |
 

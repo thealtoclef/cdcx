@@ -1,7 +1,7 @@
 # cdcx-mysql
 
-The MySQL source of cdcx: bounded reads of the binlog, by file position or GTID set, and row identity range
-snapshots, as Arrow record batches. It supports MySQL 8.0 from 8.0.26, which managed services still run, and the
+The MySQL source of cdcx: bounded reads of the binlog, by file position or GTID set, and range snapshots, as Arrow
+record batches. It supports MySQL 8.0 from 8.0.26, which managed services still run, and the
 long-term support releases 8.4 and 9.7; its tests run on the newest patch release of each. Innovation releases (26.7,
 26.10, ...), servers older than 8.0.26 and MariaDB are not supported.
 
@@ -14,8 +14,17 @@ A table's row identity, the columns a caller merges its rows on and a snapshot s
 generated invisible one (`my_row_id`) included, or else the first unique index whose columns are all `NOT NULL`,
 whole and stored, without a prefix, an expression or a virtual generated column: the index InnoDB clusters a table
 without a primary key on, which the server lists in `SHOW INDEX` before any other. Each batch marks those columns
-with the Arrow field metadata `cdcx.identity` set to `true`. A table with neither is rejected, as its rows cannot be
-told apart.
+with the Arrow field metadata `cdcx.identity` set to `true`.
+
+A table with neither is read as rows without an identity: its batches mark no column, so the caller appends them,
+keeping duplicates as the table holds them. An update yields a delete of the whole old row, from the full row image,
+before the new row. Its snapshot is split by ranges of the leading column of its first visible B-tree index, each
+chunk holding every row of its values and its open first chunk also the column's NULLs, or, with no such index, is
+one chunk per partition. An index chunk is read a page of whole value groups at a time, each page ending before
+the value a short index-only query finds about one batch further along the index. A group larger than a page, the
+column's NULLs, and a chunk of a table with no index have nothing to page by, so each is read in one statement
+whose rows stream into batches; the statement timeout does not apply to it, and while it runs it holds a read view
+and the table's metadata lock, so a DDL on the table waits for it.
 
 ## Positions and replica reads
 
@@ -94,7 +103,7 @@ lost even so, or when the caller has to act.
 | An `XA COMMIT` after a start read from the server while its transaction was prepared, as before a snapshot | The read finds the prepare in the binlog before its start and reads from there; by file position it reads again the transactions between them. If the binlog no longer holds the prepare, the read fails naming the XID. A prepare without a GTID fails a read by GTID set | Merge on the row identity; after the failure, take a new snapshot |
 | XA transactions whose held rows of the requested tables take more than `batch_bytes` in memory: the one being read, and those prepared and not yet decided | The read fails naming the XID that crossed it: rows are held until their transaction commits | Raise `batch_bytes` |
 | An `ALTER TABLE` the server accepts but cdcx cannot parse (none of the forms its tests cover), with unread rows of its table written before it | The read fails at the first such row, naming the statement; other tables read on | Take a new snapshot of the table and read from the position it started at |
-| The primary key added or dropped, or a column added to it, or on a table without a primary key, any index dropped, the identity's unique index added, or a column redefined, with unread rows of the table written before it | The read fails at the first such row, naming the DDL's position: the row identity before it cannot be told, and a row is never marked with the identity after it | Take a new snapshot and read from the position it started at |
+| The primary key added or dropped, or a column added to it, or on a table without a primary key, any index dropped, the identity's unique index added, or a column redefined, with unread rows of the table written before it | The rows written before it are read without an identity, as a table without one is, since the identity they had cannot be told; an update among them yields the old row's delete | Append those rows, or take a new snapshot and read from the position it started at |
 | A start GTID set holding transactions the server never executed, as after a failover to a replica that lagged behind the primary | The read fails naming the missing transactions: their changes exist only on the former primary | Take a new snapshot, or remove those transactions from the stored position to accept that their changes are lost |
 | A DDL statement written while a read loads the catalog | The read fails before it reads a row | Retry the read |
 | An online schema change (gh-ost, pt-online-schema-change) | The read follows the copy table through the swap: its rows before the swap are the requested table's, so its backfill arrives as inserts of rows that already exist | Merge on the row identity |

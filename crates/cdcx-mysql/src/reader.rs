@@ -853,8 +853,8 @@ impl MysqlReader {
                 (None, Some(after)) => changes.push((Operation::Insert, after)),
                 (Some(before), None) => changes.push((Operation::Delete, before)),
                 (Some(before), Some(after)) => {
-                    // a changed key moves the row: the old key is gone
-                    if relation.changes_key(&before, &after) {
+                    // a changed key moves the row: the old key is gone; without a key, the old row is gone
+                    if relation.moves_row(&before, &after) {
                         changes.push((Operation::Delete, before));
                     }
                     changes.push((Operation::Update, after));

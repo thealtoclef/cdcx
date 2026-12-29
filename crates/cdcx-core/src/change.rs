@@ -202,7 +202,8 @@ pub struct ChangeBatch<P> {
 
 impl<P> ChangeBatch<P> {
     /// Appends the metadata columns after the data columns, and marks the row identity's columns, `identity` as
-    /// positions among the data columns, in their field metadata.
+    /// positions among the data columns, in their field metadata. A table without a row identity marks none: its
+    /// rows cannot be merged on a key, only appended.
     pub fn try_new(
         table: TableRef,
         data: RecordBatch,
@@ -229,12 +230,6 @@ impl<P> ChangeBatch<P> {
             });
         }
 
-        if identity.is_empty() {
-            return Err(Error::NoRowIdentity {
-                table: table.to_string(),
-                identity: "row identity columns".to_owned(),
-            });
-        }
         let mut fields: Vec<FieldRef> = schema.fields().iter().cloned().collect();
         for &column in identity {
             let field = fields.get_mut(column).ok_or_else(|| Error::IdentityColumnMissing {

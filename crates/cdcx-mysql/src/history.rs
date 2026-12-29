@@ -186,10 +186,9 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
     match change {
         ColumnChange::Add(name) => {
             let index = find(relation, name)?;
+            // the identity before a column of it was added is unknown
             if relation.key.contains(&index) {
-                return Err(format!(
-                    "column {name} is part of the row identity, so the identity before it was added is unknown"
-                ));
+                forget_identity(relation);
             }
             relation.columns.remove(index);
             relation.key = relation
@@ -205,12 +204,10 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
         }
         ColumnChange::Change { from, to, moved } => {
             let index = find(relation, to)?;
-            // a column's nullability decides whether a unique index on it can identify a row
+            // a column's nullability decides whether a unique index on it can identify a row, so which one did
+            // before is unknown in a table without a primary key
             if !relation.primary_key {
-                return Err(format!(
-                    "column {to} was redefined in a table without a primary key, so which unique index identified \
-                     its rows before is unknown"
-                ));
+                forget_identity(relation);
             }
             if *moved {
                 return Err(format!(
@@ -233,7 +230,7 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
                 "column {name} was dropped, so where it stood before is unknown"
             ));
         }
-        ColumnChange::Identity(change) => undo_identity_change(relation, change)?,
+        ColumnChange::Identity(change) => undo_identity_change(relation, change),
         ColumnChange::Unknown(reason) => return Err(reason.clone()),
         ColumnChange::RenameTable(_) | ColumnChange::Other | ColumnChange::RowsBypassed { .. } => {}
     }
@@ -243,34 +240,30 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
 /// Undoes a change of the indexes that may identify a row. A primary key outranks every unique index, so only a
 /// change of the primary key itself changes the identity of a table that has one; a unique index added to a table
 /// without one comes after the indexes it already had, so only adding the identity's own index changes it, while a
-/// dropped index may have been the identity.
-fn undo_identity_change(relation: &Relation, change: &IdentityChange) -> Result<(), String> {
-    match change {
-        IdentityChange::PrimaryKey => {
-            Err("the primary key was added or dropped, so the row identity before is unknown".to_owned())
-        }
+/// dropped index may have been the identity. Where the identity before is unknown, the rows before are read without
+/// one, as a table without a row identity's are: that keeps every row, where a guessed identity could merge
+/// distinct rows into one.
+fn undo_identity_change(relation: &mut Relation, change: &IdentityChange) {
+    let unknown = match change {
+        IdentityChange::PrimaryKey => true,
         IdentityChange::Unique(columns) => {
             let identity: Vec<&str> = relation
                 .key
                 .iter()
                 .filter_map(|&index| relation.columns.get(index).map(|column| column.name.as_str()))
                 .collect();
-            match !relation.primary_key && identity == *columns {
-                true => Err(format!(
-                    "the unique index on ({}) identifies the table's rows, so the identity before it was added is \
-                     unknown",
-                    columns.join(", ")
-                )),
-                false => Ok(()),
-            }
+            !relation.primary_key && identity == *columns
         }
-        IdentityChange::IndexDropped if relation.primary_key => Ok(()),
-        IdentityChange::IndexDropped => Err(
-            "an index was dropped from a table without a primary key, so which unique index identified its rows \
-             before is unknown"
-                .to_owned(),
-        ),
+        IdentityChange::IndexDropped => !relation.primary_key,
+    };
+    if unknown {
+        forget_identity(relation);
     }
+}
+
+fn forget_identity(relation: &mut Relation) {
+    relation.key.clear();
+    relation.primary_key = false;
 }
 
 #[cfg(test)]
@@ -492,35 +485,42 @@ mod tests {
     }
 
     #[test]
-    fn leaves_the_identity_before_a_change_of_it_unknown_and_keeps_a_primary_key_across_other_indexes() {
-        let unknown = |state: &TableState| matches!(state, TableState::Unknown { .. });
+    fn reads_rows_before_a_change_of_the_identity_without_one_and_keeps_a_primary_key_across_other_indexes() {
         let keyed = relation("items", &["id", "code"]);
         let mut unkeyed = (*relation("items", &["id", "code"])).clone();
         unkeyed.key = vec![1];
         unkeyed.primary_key = false;
         let unkeyed = Arc::new(unkeyed);
         let identity = |change| alter("items", vec![ColumnChange::Identity(change)]);
-        let at =
-            |relation: &Arc<Relation>, ddl: Ddl| unknown(TableHistory::new(Arc::clone(relation), &[(100, ddl)]).at(50));
+        // the identity's columns before the change, or none when they are unknown
+        let key_before =
+            |relation: &Arc<Relation>, ddl: Ddl| match TableHistory::new(Arc::clone(relation), &[(100, ddl)]).at(50) {
+                TableState::Present(before) => before.key.clone(),
+                other => panic!("{other:?}"),
+            };
+        let redefined = alter(
+            "items",
+            vec![ColumnChange::Change {
+                from: "id".into(),
+                to: "id".into(),
+                moved: false,
+            }],
+        );
 
-        assert!(at(&keyed, identity(IdentityChange::PrimaryKey)));
-        assert!(!at(&keyed, identity(IdentityChange::IndexDropped)));
-        assert!(!at(&keyed, identity(IdentityChange::Unique(vec!["id".into()]))));
-        assert!(at(&keyed, alter("items", vec![ColumnChange::Add("id".into())])));
-        assert!(at(&unkeyed, identity(IdentityChange::IndexDropped)));
-        assert!(at(&unkeyed, identity(IdentityChange::Unique(vec!["code".into()]))));
-        assert!(!at(&unkeyed, identity(IdentityChange::Unique(vec!["id".into()]))));
-        assert!(at(
-            &unkeyed,
-            alter(
-                "items",
-                vec![ColumnChange::Change {
-                    from: "id".into(),
-                    to: "id".into(),
-                    moved: false
-                }]
-            )
-        ));
+        assert!(key_before(&keyed, identity(IdentityChange::PrimaryKey)).is_empty());
+        assert_eq!(key_before(&keyed, identity(IdentityChange::IndexDropped)), [0]);
+        assert_eq!(
+            key_before(&keyed, identity(IdentityChange::Unique(vec!["id".into()]))),
+            [0]
+        );
+        assert!(key_before(&keyed, alter("items", vec![ColumnChange::Add("id".into())])).is_empty());
+        assert!(key_before(&unkeyed, identity(IdentityChange::IndexDropped)).is_empty());
+        assert!(key_before(&unkeyed, identity(IdentityChange::Unique(vec!["code".into()]))).is_empty());
+        assert_eq!(
+            key_before(&unkeyed, identity(IdentityChange::Unique(vec!["id".into()]))),
+            [1]
+        );
+        assert!(key_before(&unkeyed, redefined).is_empty());
     }
 
     #[test]

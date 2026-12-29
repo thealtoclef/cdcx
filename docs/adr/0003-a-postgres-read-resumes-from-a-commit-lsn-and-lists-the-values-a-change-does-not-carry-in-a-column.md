@@ -93,11 +93,10 @@ because the server would silently skip the changes in between, and if the start 
 position, as after a failover to a primary that never wrote it, because the changes written until the server
 gets there would be skipped. It fails if the stop is past that position, because on an idle server the stream would
 never reach it and the read would never end; so every change a read returns was written before it started. It fails if a requested table is not in the publication, because its changes would
-never arrive. It fails if a requested table has no row identity, because its changes cannot be merged; a
-table that logs full old rows is checked again at each of its Relation messages, as its key may have been dropped
-since. It fails if the publication publishes only part of what a snapshot reads: a column list or a row
-filter for a requested table, an operation it does not publish (`publish = 'insert, update'` drops deletes and
-truncates), or Postgres 18's stored generated columns, which snapshots do not read. The standby status the reader sends confirms the caller's stored position, and confirms nothing
+never arrive. It fails if the publication publishes only part of what a snapshot reads: a column list or a row
+filter for a requested table, or an operation it does not publish (`publish = 'insert, update'` drops deletes and
+truncates). Postgres 18's stored generated columns, which a publication may publish and snapshots do not read, are
+left out of the changes, so both carry the same columns. The standby status the reader sends confirms the caller's stored position, and confirms nothing
 when there is none. A stored position after the start fails the read: confirming it would let the server discard
 changes the read has not yet returned.
 

@@ -16,7 +16,6 @@ const FULL_ROW_CAPTURE_TYPES: [&str; 2] = ["NEW_ROW", "NEW_ROW_AND_OLD_VALUES"];
 const NOT_NULL: &str = " NOT NULL";
 /// What a descending key column adds to its type, which decides the order of the key's index.
 const DESCENDING: &str = " DESC";
-const IDENTITY: &str = "primary key column, as it is declared with PRIMARY KEY ()";
 
 fn cell(row: &Row, index: usize, context: &str) -> Result<Option<String>> {
     let value = row
@@ -201,8 +200,7 @@ async fn discover_stream(client: &DatabaseClient, name: &str) -> Result<Vec<Disc
            FROM stream s CROSS JOIN INFORMATION_SCHEMA.CHANGE_STREAM_TABLES t \
            WHERE NOT s.watches_all AND t.CHANGE_STREAM_NAME = @name \
          ) \
-         SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.ALL_COLUMNS, COUNT(k.COLUMN_NAME) > 0, \
-           MIN(IF(c.IS_GENERATED != 'NEVER', k.COLUMN_NAME, NULL)), \
+         SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.ALL_COLUMNS, \
            COUNT(k.COLUMN_NAME) = COUNT(c.IS_GENERATED) \
          FROM stream s LEFT JOIN tracked t ON TRUE \
          LEFT JOIN INFORMATION_SCHEMA.INDEX_COLUMNS k ON k.TABLE_SCHEMA = t.TABLE_SCHEMA \
@@ -229,16 +227,6 @@ async fn discover_stream(client: &DatabaseClient, name: &str) -> Result<Vec<Disc
         let rejection_reason = if required(row, 2, context)? == "false" {
             Some(partial_columns(name, &table).to_string())
         } else if required(row, 3, context)? == "false" {
-            Some(format!("No {IDENTITY}"))
-        } else if let Some(column) = cell(row, 4, context)? {
-            Some(
-                Error::KeyGenerated {
-                    table: table.to_string(),
-                    column,
-                }
-                .to_string(),
-            )
-        } else if required(row, 5, context)? == "false" {
             return Err(unexpected(
                 context,
                 format!("key column metadata is not visible for table {table}"),
@@ -255,14 +243,16 @@ async fn discover_stream(client: &DatabaseClient, name: &str) -> Result<Vec<Disc
 }
 
 /// The names of the columns a change stream records, in table order: every column but the generated ones, which
-/// change records leave out.
+/// change records leave out, except a primary key's, which a change stream always tracks.
 pub(crate) async fn read_columns(client: &DatabaseClient, table: &TableRef) -> Result<Vec<String>> {
     let context = format!("reading the columns of table {table}");
     let rows = query_rows(
         client,
         Statement::builder(
             "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS \
-             WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @name AND IS_GENERATED = 'NEVER' \
+             WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @name AND (IS_GENERATED = 'NEVER' OR COLUMN_NAME IN ( \
+               SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.INDEX_COLUMNS \
+               WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @name AND INDEX_TYPE = 'PRIMARY_KEY')) \
              ORDER BY ORDINAL_POSITION",
         )
         .add_param("schema", table.schema.as_str())
@@ -281,14 +271,14 @@ pub(crate) async fn read_columns(client: &DatabaseClient, table: &TableRef) -> R
 
 /// The primary key's columns in key order, each typed as the catalog writes it, with ` NOT NULL` for a column that
 /// cannot be NULL, then ` DESC` for a descending key column. The primary key is the table's row identity: a table
-/// declared with `PRIMARY KEY ()`, which holds one row, has none, and one with a generated key column has none a
-/// change record carries.
+/// declared with `PRIMARY KEY ()`, which holds one row at most, has no columns in it. A generated key column is in
+/// every change record, as a change stream always tracks the primary key.
 pub(crate) async fn read_key(client: &DatabaseClient, table: &TableRef) -> Result<Vec<KeyColumn>> {
     let context = format!("reading the primary key of table {table}");
     let rows = query_rows(
         client,
         Statement::builder(
-            "SELECT k.COLUMN_NAME, c.SPANNER_TYPE, c.IS_NULLABLE, k.COLUMN_ORDERING, c.IS_GENERATED \
+            "SELECT k.COLUMN_NAME, c.SPANNER_TYPE, c.IS_NULLABLE, k.COLUMN_ORDERING \
              FROM INFORMATION_SCHEMA.INDEX_COLUMNS k \
              JOIN INFORMATION_SCHEMA.COLUMNS c ON c.TABLE_SCHEMA = k.TABLE_SCHEMA \
              AND c.TABLE_NAME = k.TABLE_NAME AND c.COLUMN_NAME = k.COLUMN_NAME \
@@ -304,20 +294,10 @@ pub(crate) async fn read_key(client: &DatabaseClient, table: &TableRef) -> Resul
     if rows.is_empty() {
         // a table that does not exist has no key either
         read_columns(client, table).await?;
-        return Err(Error::Core(cdcx_core::Error::NoRowIdentity {
-            table: table.to_string(),
-            identity: IDENTITY.to_owned(),
-        }));
     }
     rows.iter()
         .map(|row| {
             let name = required(row, 0, &context)?;
-            if required(row, 4, &context)? != "NEVER" {
-                return Err(Error::KeyGenerated {
-                    table: table.to_string(),
-                    column: name,
-                });
-            }
             let nullable = required(row, 2, &context)? == "YES";
             let ordering = required(row, 3, &context)?;
             let descending = match ordering.as_str() {

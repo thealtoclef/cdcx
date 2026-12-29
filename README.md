@@ -16,10 +16,11 @@ behind shared core traits, so adding a source does not change how the others are
 - **Arrow out**: a read yields record batches one at a time, each with rows of a single table and at most
   `batch_rows` rows, plus metadata columns `_cdc_op`, `_cdc_commit_ts`,
   `_cdc_position` and `_cdc_unavailable`. One source type maps to one Arrow type, in snapshots and changes alike.
-- **Snapshots as bounded reads**: a table is planned into chunks along its row identity, and each page of a chunk
-  is read with a bounded query. The caller decides when to take a snapshot and how to spread its chunks.
+- **Snapshots as bounded reads**: a table is planned into chunks along its row identity, or for a table without
+  one along what its engine offers (index values, pages), and each page of a chunk is read with a bounded query. The caller decides when to take a snapshot and how to spread its chunks.
 - **Row identity from the source**: each table's merge key is read from the source's catalog and marked in every
-  batch (`cdcx.identity` field metadata), so a pipeline over many tables needs no configuration per table.
+  batch (`cdcx.identity` field metadata), so a pipeline over many tables needs no configuration per table. A table
+  without one is read too, its batches marking no column, for the caller to append.
 - **Minimal source impact**: cdcx works with the engine's default configuration and never changes the source. It
   takes no lock beyond the one any plain read takes, and holds no long-running transaction.
 - **Fails loudly**: an unknown type, an unparseable DDL statement or a gap in the stream is an error that names

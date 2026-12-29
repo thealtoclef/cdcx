@@ -430,18 +430,13 @@ async fn fails_on_a_server_writing_minimal_row_images() {
 }
 
 #[tokio::test]
-async fn fails_on_a_missing_table_or_one_without_a_primary_key() {
-    let f = Fixture::new(&["CREATE TABLE keyless (id int)"]).await;
+async fn fails_on_a_missing_table() {
+    let f = Fixture::new(&[]).await;
     let start = f.position(PositionKind::File).await;
 
-    let missing = f.read_err(f.options(&["missing"], start.clone(), start.clone())).await;
-    let keyless = f.read_err(f.options(&["keyless"], start.clone(), start)).await;
+    let missing = f.read_err(f.options(&["missing"], start.clone(), start)).await;
 
     assert!(missing.contains("test.missing"), "{missing}");
-    assert!(
-        keyless.contains("test.keyless") && keyless.contains("primary key"),
-        "{keyless}"
-    );
 }
 
 #[tokio::test]

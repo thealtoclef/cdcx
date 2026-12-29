@@ -1,7 +1,7 @@
 use cdcx_core::TableRef;
 use cdcx_postgres::{DropSlotOptions, PrepareOptions, drop_slot, prepare};
 
-use crate::fixture::{Fixture, rows};
+use crate::fixture::{Fixture, all, rows};
 
 fn prepare_options(f: &Fixture, tables: &[&str]) -> PrepareOptions {
     PrepareOptions {
@@ -234,10 +234,10 @@ async fn fails_on_a_publication_that_skips_operations() {
 }
 
 #[tokio::test]
-async fn fails_on_a_publication_that_publishes_generated_columns() {
+async fn reads_a_publication_that_publishes_generated_columns_without_them_as_a_snapshot_does() {
     let f = Fixture::new(
         "generated",
-        &["CREATE TABLE generated (id int PRIMARY KEY, twice int GENERATED ALWAYS AS (id * 2) STORED)"],
+        &["CREATE TABLE generated (id int PRIMARY KEY, twice int GENERATED ALWAYS AS (id * 2) STORED, label text)"],
     )
     .await;
     // publications publish generated columns from Postgres 18 on
@@ -246,14 +246,34 @@ async fn fails_on_a_publication_that_publishes_generated_columns() {
     }
     f.execute("CREATE PUBLICATION pub_generated FOR TABLE generated WITH (publish_generated_columns = stored)")
         .await;
-
-    let err = prepare(&f.connection, &prepare_options(&f, &["generated"]))
+    prepare(&f.connection, &prepare_options(&f, &["generated"]))
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap();
+    let start = f.position().await;
+    f.execute("INSERT INTO generated (id, label) VALUES (1, 'a')").await;
+    f.execute("UPDATE generated SET id = 2, label = 'b'").await;
+    f.execute("DELETE FROM generated").await;
+    f.execute("INSERT INTO generated (id, label) VALUES (3, 'c')").await;
+    let stop = f.position().await;
 
-    assert!(
-        err.contains("pub_generated") && err.contains("generated columns"),
-        "{err}"
+    let (changes, _) = f.read_all(f.options(&["generated"], start, stop)).await;
+    let snapshot = f.snapshot("generated", 10).await;
+
+    assert_eq!(
+        all(&changes, &["id", "label", "_cdc_op"]),
+        [
+            "id=1 label=a _cdc_op=insert",
+            "id=1 label=NULL _cdc_op=delete",
+            "id=2 label=b _cdc_op=update",
+            "id=2 label=NULL _cdc_op=delete",
+            "id=3 label=c _cdc_op=insert",
+        ]
     );
+    for batch in &changes {
+        assert_eq!(
+            batch.batch().schema().fields()[..2],
+            snapshot[0].batch().schema().fields()[..2]
+        );
+        assert!(batch.batch().column_by_name("twice").is_none());
+    }
 }

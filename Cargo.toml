@@ -30,7 +30,7 @@ tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 # replication (copy-both and the pgoutput decoder) lives in Materialize's fork; pin an exact commit
 tokio-postgres = { git = "https://github.com/MaterializeInc/rust-postgres", default-features = false, rev = "0a2c9f9ec9f323dc7dd6553782bc3f18d9d6bb00" }
 postgres-replication = { git = "https://github.com/MaterializeInc/rust-postgres", default-features = false, rev = "0a2c9f9ec9f323dc7dd6553782bc3f18d9d6bb00" }

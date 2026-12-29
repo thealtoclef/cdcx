@@ -38,8 +38,8 @@ def test_discovers_only_watched_tables_and_reports_table_blockers(sp: Spanner) -
     assert tables["", "py_discovery_default"] is None
     assert tables["discovery", "items"] is None
     assert "only some columns" in (tables["discovery", "partial"] or "")
-    assert "PRIMARY KEY ()" in (tables["discovery", "single"] or "")
-    assert "shard" in (tables["discovery", "sharded"] or "")
+    assert tables["discovery", "single"] is None
+    assert tables["discovery", "sharded"] is None
 
     all_tables = dict(spanner.discover_tables(connection=sp.connection, change_stream=SPANNER_STREAM))
     assert all_tables["discovery", "partial"] is None

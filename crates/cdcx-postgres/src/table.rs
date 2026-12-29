@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::builder::{StringBuilder, UInt64Builder};
@@ -20,16 +20,21 @@ use cdcx_core::Error as CoreError;
 pub(crate) struct Relation {
     pub(crate) table: TableRef,
     columns: Vec<RelationColumn>,
-    /// positions of the row identity's columns: the primary key's, or the replica identity index's when the table has
-    /// no primary key. They mark the batch's identity, tell whether an update of a table logging full old rows
+    /// positions of the row identity's columns: the replica identity index's, or else the primary key's; none for a
+    /// table without either. They mark the batch's identity, tell whether an update of a table logging full old rows
     /// changed the key, and end a snapshot page at the last key read
     key: Vec<usize>,
+    /// values in a row the stream sends, which holds generated columns the relation leaves out when the
+    /// publication publishes them
+    tuple_len: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RelationColumn {
     name: String,
     column_type: PgType,
+    /// where the column's value is in a row the stream sends
+    position: usize,
 }
 
 impl Relation {
@@ -38,7 +43,12 @@ impl Relation {
     pub(crate) fn lacks_key(&self, key: &[TupleData]) -> bool {
         self.key
             .iter()
-            .any(|&index| matches!(key.get(index), Some(TupleData::Null)))
+            .any(|&index| matches!(self.value(key, index), Some(TupleData::Null)))
+    }
+
+    /// Column `index`'s value in a row the stream sends.
+    fn value<'a>(&self, tuple: &'a [TupleData], index: usize) -> Option<&'a TupleData> {
+        self.columns.get(index).and_then(|column| tuple.get(column.position))
     }
 
     pub(crate) fn table_of(body: &RelationBody) -> Result<TableRef> {
@@ -52,19 +62,23 @@ impl Relation {
         Ok(TableRef::new(schema, name))
     }
 
-    /// A table's columns as a Relation message announces them. A type the catalog does not hold but `dropped`
-    /// names, from pgoutput's Type message, was dropped after the change was written: its values are read as text
-    /// tagged with that name.
+    /// A table's columns as a Relation message announces them, but the `generated` ones, which a publication that
+    /// publishes them sends and a snapshot does not read. A type the catalog does not hold but `dropped` names, from
+    /// pgoutput's Type message, was dropped after the change was written: its values are read as text tagged with
+    /// that name.
     pub(crate) fn from_body(
         table: TableRef,
         body: &RelationBody,
         catalog: &TypeCatalog,
         dropped: &HashMap<u32, Arc<str>>,
+        generated: &HashSet<String>,
     ) -> Result<Self> {
         let columns = body
             .columns()
             .iter()
-            .map(|column| {
+            .enumerate()
+            .filter(|(_, column)| column.name().map_or(true, |name| !generated.contains(name)))
+            .map(|(position, column)| {
                 let name = column
                     .name()
                     .map_err(|e| Error::MalformedRelation {
@@ -79,13 +93,18 @@ impl Relation {
                     }
                     resolved => resolved?,
                 };
-                Ok(RelationColumn { name, column_type })
+                Ok(RelationColumn {
+                    name,
+                    column_type,
+                    position,
+                })
             })
             .collect::<Result<_>>()?;
         Ok(Self {
             table,
             columns,
             key: Vec::new(),
+            tuple_len: body.columns().len(),
         })
     }
 
@@ -111,13 +130,19 @@ impl Relation {
     ) -> Result<Self> {
         let columns = columns
             .into_iter()
-            .map(|(name, oid, modifier)| {
+            .enumerate()
+            .map(|(position, (name, oid, modifier))| {
                 let column_type = resolve_column(catalog, &table, &name, oid, modifier)?;
-                Ok(RelationColumn { name, column_type })
+                Ok(RelationColumn {
+                    name,
+                    column_type,
+                    position,
+                })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             table,
+            tuple_len: columns.len(),
             columns,
             key: Vec::new(),
         })
@@ -139,14 +164,32 @@ impl Relation {
         Ok(self)
     }
 
-    /// Whether an update moved the row to another row identity; an unchanged TOAST value is not a change.
-    pub(crate) fn changes_key(&self, old: &[TupleData], new: &[TupleData]) -> bool {
-        self.key.iter().any(|&index| match (old.get(index), new.get(index)) {
-            (_, Some(TupleData::UnchangedToast)) => false,
-            (Some(TupleData::Null), Some(TupleData::Null)) => false,
-            (Some(TupleData::Text(old)), Some(TupleData::Text(new))) => old != new,
-            _ => true,
-        })
+    /// Sets the row identity a change read takes from its Relation message or the current catalog: none when a
+    /// column of it is not in the relation, as when it was renamed after the change was written, since which
+    /// columns identified the row then is unknown, and rows without an identity are all kept.
+    pub(crate) fn with_change_key(mut self, key: &[String]) -> Self {
+        let positions: Option<Vec<usize>> = key
+            .iter()
+            .map(|name| self.columns.iter().position(|column| column.name == *name))
+            .collect();
+        self.key = positions.unwrap_or_default();
+        self
+    }
+
+    /// Whether an update of a table logging full old rows yields the old row's delete: it moved the row to another
+    /// row identity, or the table has none that matches the new row to the old. An unchanged TOAST value is not a
+    /// change.
+    pub(crate) fn moves_row(&self, old: &[TupleData], new: &[TupleData]) -> bool {
+        self.key.is_empty()
+            || self
+                .key
+                .iter()
+                .any(|&index| match (self.value(old, index), self.value(new, index)) {
+                    (_, Some(TupleData::UnchangedToast)) => false,
+                    (Some(TupleData::Null), Some(TupleData::Null)) => false,
+                    (Some(TupleData::Text(old)), Some(TupleData::Text(new))) => old != new,
+                    _ => true,
+                })
     }
 
     pub(crate) fn column_count(&self) -> usize {
@@ -227,12 +270,12 @@ impl TableBuffer {
             Tuple::Row(tuple) => (tuple, false),
             Tuple::Key(tuple) => (tuple, true),
         };
-        if tuple.len() != columns.len() {
+        if tuple.len() != self.relation.tuple_len {
             return Err(protocol(format!(
                 "row of table {} has {} values for {} columns",
                 self.relation.table,
                 tuple.len(),
-                columns.len()
+                self.relation.tuple_len
             )));
         }
         // a truncate's row carries no data
@@ -243,7 +286,7 @@ impl TableBuffer {
                 .relation
                 .key
                 .iter()
-                .find(|&&index| matches!(tuple.get(index), Some(TupleData::Null)))
+                .find(|&&index| matches!(self.relation.value(tuple, index), Some(TupleData::Null)))
         {
             return Err(Error::IdentityNull {
                 table: self.relation.table.to_string(),
@@ -251,8 +294,8 @@ impl TableBuffer {
                 lsn: Lsn::from(change.lsn).to_string(),
             });
         }
-        for (index, (column, value)) in columns.iter().zip(tuple).enumerate() {
-            let value = match value {
+        for (index, column) in columns.iter().enumerate() {
+            let value = match &tuple[column.position] {
                 _ if truncate => {
                     self.changes.mark_unavailable(&column.name);
                     &TupleData::Null
@@ -261,7 +304,7 @@ impl TableBuffer {
                     self.changes.mark_unavailable(&column.name);
                     &TupleData::Null
                 }
-                TupleData::UnchangedToast => match change.old_tuple.and_then(|old| old.get(index)) {
+                TupleData::UnchangedToast => match change.old_tuple.and_then(|old| self.relation.value(old, index)) {
                     Some(old @ TupleData::Text(_)) => old,
                     _ => {
                         self.changes.mark_unavailable(&column.name);
@@ -396,9 +439,18 @@ mod tests {
             .with_key(&["id".to_owned()], |_, column| panic!("{column}"))
             .unwrap();
 
-        assert!(!relation.changes_key(&[text("a"), text("1")], &[text("b"), text("1")]));
-        assert!(relation.changes_key(&[text("a"), text("1")], &[text("a"), text("2")]));
-        assert!(!relation.changes_key(&[text("a"), text("1")], &[text("a"), TupleData::UnchangedToast]));
+        assert!(!relation.moves_row(&[text("a"), text("1")], &[text("b"), text("1")]));
+        assert!(relation.moves_row(&[text("a"), text("1")], &[text("a"), text("2")]));
+        assert!(!relation.moves_row(&[text("a"), text("1")], &[text("a"), TupleData::UnchangedToast]));
+    }
+
+    #[test]
+    fn moves_every_updated_row_of_a_table_without_a_row_identity() {
+        let catalog = TypeCatalog::new([], [], []);
+        let columns = [("label".to_owned(), 25, -1)];
+        let relation = Relation::from_columns(TableRef::new("public", "t"), columns, &catalog).unwrap();
+
+        assert!(relation.moves_row(&[text("a")], &[text("a")]));
     }
 
     #[test]

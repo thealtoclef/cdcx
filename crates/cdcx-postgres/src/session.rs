@@ -271,7 +271,9 @@ pub(crate) fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-pub(crate) async fn check_publication(client: &Client, publication: &str, tables: &[TableRef]) -> Result<()> {
+/// Checks that the publication publishes every requested table whole, and answers whether it publishes generated
+/// columns, which a change read leaves out.
+pub(crate) async fn check_publication(client: &Client, publication: &str, tables: &[TableRef]) -> Result<bool> {
     let query = format!(
         "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {}",
         quote_literal(publication)
@@ -291,13 +293,7 @@ pub(crate) async fn check_publication(client: &Client, publication: &str, tables
     }
     check_operations(client, publication).await?;
     check_filters(client, publication, tables).await?;
-    check_generated_columns(client, publication).await?;
-    for table in tables {
-        // changes are merged on the row identity, whatever the replica identity logs
-        read_identity(client, table, &Relation::Named(table)).await?;
-        check_replica_identity(client, table, &Relation::Named(table)).await?;
-    }
-    Ok(())
+    publishes_generated_columns(client, publication).await
 }
 
 /// A publication that skips an operation drops changes a snapshot still holds.
@@ -358,9 +354,9 @@ async fn check_filters(client: &Client, publication: &str, tables: &[TableRef]) 
     Ok(())
 }
 
-/// Postgres 18 can publish stored generated columns, which a snapshot does not read; read as JSON, the setting is
+/// Whether the publication publishes stored generated columns, as Postgres 18 can; read as JSON, the setting is
 /// absent before 18, where nothing publishes them.
-async fn check_generated_columns(client: &Client, publication: &str) -> Result<()> {
+async fn publishes_generated_columns(client: &Client, publication: &str) -> Result<bool> {
     let query = format!(
         "SELECT to_jsonb(p) ->> 'pubgencols' FROM pg_publication p WHERE pubname = {}",
         quote_literal(publication)
@@ -370,39 +366,36 @@ async fn check_generated_columns(client: &Client, publication: &str) -> Result<(
         _ => None,
     })
     .await?;
-    if published.contains(&true) {
-        return Err(Error::PublicationGeneratedColumns {
-            publication: publication.to_owned(),
-        });
-    }
-    Ok(())
+    Ok(published.contains(&true))
 }
 
-/// An update or a delete carries the old row's replica identity; a caller merges on the row identity, the primary
-/// key of a table that has one, so an identity index of such a table must be the primary key's. A default or full
-/// identity carries it.
-pub(crate) async fn check_replica_identity(client: &Client, table: &TableRef, relation: &Relation<'_>) -> Result<()> {
-    let query = conflicting_replica_index(&relation.to_sql());
-    let indexes = read_rows(client, &query, |row| match row {
-        [Some(index)] => Some(index.clone()),
+/// A table's stored generated columns, which pgoutput leaves out of its rows unless the publication publishes them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GeneratedColumns {
+    pub(crate) names: HashSet<String>,
+    /// whether one is a column of the row identity, whose key the stream then logs only part of
+    pub(crate) keyed: bool,
+}
+
+/// The generated columns of a table, and whether its row identity holds one.
+pub(crate) async fn read_generated_columns(client: &Client, table: &TableRef) -> Result<GeneratedColumns> {
+    let relation = Relation::Named(table).to_sql();
+    let query = format!(
+        "SELECT a.attname, a.attnum = ANY (COALESCE((SELECT (i.indkey::pg_catalog.int2[])[0:i.indnkeyatts - 1] \
+         FROM pg_catalog.pg_index i WHERE i.indrelid = {relation} AND (i.indisprimary OR i.indisreplident) \
+         ORDER BY i.indisreplident DESC, i.indisprimary DESC LIMIT 1), '{{}}'))::text \
+         FROM pg_catalog.pg_attribute a WHERE a.attrelid = {relation} AND a.attnum > 0 \
+         AND NOT a.attisdropped AND a.attgenerated <> ''"
+    );
+    let rows = read_rows(client, &query, |row| match row {
+        [Some(name), Some(keyed)] => Some((name.clone(), keyed == "true")),
         _ => None,
     })
     .await?;
-    match indexes.into_iter().next() {
-        Some(index) => Err(Error::ReplicaIdentityIndex {
-            table: table.to_string(),
-            index,
-        }),
-        None => Ok(()),
-    }
-}
-
-fn conflicting_replica_index(relation: &str) -> String {
-    format!(
-        "SELECT x.relname FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid \
-         WHERE i.indrelid = {relation} AND i.indisreplident AND NOT i.indisprimary \
-         AND EXISTS (SELECT FROM pg_catalog.pg_index p WHERE p.indrelid = {relation} AND p.indisprimary)"
-    )
+    Ok(GeneratedColumns {
+        keyed: rows.iter().any(|(_, keyed)| *keyed),
+        names: rows.into_iter().map(|(name, _)| name).collect(),
+    })
 }
 
 /// A table in a catalog query: by its current name, or by its OID, which a rename does not change.
@@ -448,34 +441,26 @@ pub(crate) async fn read_table_oids(client: &Client, tables: &[TableRef]) -> Res
     Ok(oids)
 }
 
-/// What a Postgres table without a row identity lacks, as the error for it names it.
-const IDENTITY: &str = "primary key, nor a replica identity index (REPLICA IDENTITY USING INDEX)";
-
-/// The row identity's columns, in key order, with each column's SQL type: the primary key's, or else the replica
-/// identity index's, which Postgres only accepts unique, not partial, not deferrable and on NOT NULL columns, and
-/// logs as the key of every update and delete. An index's `INCLUDE` columns are not part of its key.
-pub(crate) async fn read_identity(
-    client: &Client,
-    table: &TableRef,
-    relation: &Relation<'_>,
-) -> Result<Vec<(String, String)>> {
+/// The row identity's columns, in key order, with each column's SQL type: the replica identity index's, which an
+/// update and a delete log as the old row's key, which Postgres only accepts unique, not partial, not deferrable
+/// and on NOT NULL columns, or else the primary key's; none for a table without either. An index's `INCLUDE`
+/// columns are not part of its key. A key that holds a stored generated column is none too: pgoutput leaves the
+/// column out of the rows and keys it sends, so the changes could not name the row they replace.
+pub(crate) async fn read_identity(client: &Client, relation: &Relation<'_>) -> Result<Vec<(String, String)>> {
     let attributes = identity_attributes(&relation.to_sql());
     let query = format!(
-        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) {attributes} \
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attgenerated <> '' {attributes} \
          ORDER BY array_position(i.indkey::int2[], a.attnum)"
     );
     let key = read_rows(client, &query, |row| match row {
-        [Some(name), Some(sql_type)] => Some((name.clone(), sql_type.clone())),
+        [Some(name), Some(sql_type), Some(generated)] => Some((name.clone(), sql_type.clone(), generated == "t")),
         _ => None,
     })
     .await?;
-    if key.is_empty() {
-        return Err(Error::Core(CoreError::NoRowIdentity {
-            table: table.to_string(),
-            identity: IDENTITY.to_owned(),
-        }));
+    if key.iter().any(|(_, _, generated)| *generated) {
+        return Ok(Vec::new());
     }
-    Ok(key)
+    Ok(key.into_iter().map(|(name, sql_type, _)| (name, sql_type)).collect())
 }
 
 fn identity_attributes(relation: &str) -> String {
@@ -484,7 +469,7 @@ fn identity_attributes(relation: &str) -> String {
          AND a.attnum = ANY ((i.indkey::pg_catalog.int2[])[0:i.indnkeyatts - 1]) \
          WHERE i.indexrelid = (SELECT indexrelid FROM pg_catalog.pg_index \
          WHERE indrelid = {relation} AND (indisprimary OR indisreplident) \
-         ORDER BY indisprimary DESC LIMIT 1)"
+         ORDER BY indisreplident DESC, indisprimary DESC LIMIT 1)"
     )
 }
 
@@ -505,16 +490,13 @@ pub async fn discover_tables(connection: &str, options: &DiscoveryOptions) -> Re
 }
 
 async fn discover_publication(client: &Client, publication: &str) -> Result<Vec<DiscoveredTable>> {
-    let attributes = identity_attributes("c.oid");
-    let conflicting_index = conflicting_replica_index("c.oid");
     let quoted = quote_literal(publication);
     // the catalog function expands all-table and schema publications and respects partition-root publishing
     let query = format!(
         "SELECT n.nspname, c.relname, CASE \
            WHEN r.prattrs IS NOT NULL THEN 'columns' \
            WHEN t.qual IS NOT NULL THEN 'filter' \
-           WHEN NOT EXISTS (SELECT 1 {attributes}) THEN 'identity' \
-         END, ({conflicting_index}) \
+         END \
          FROM pg_catalog.pg_publication p \
          LEFT JOIN LATERAL pg_catalog.pg_get_publication_tables(p.pubname) t ON true \
          LEFT JOIN pg_catalog.pg_class c ON c.oid = t.relid \
@@ -524,8 +506,8 @@ async fn discover_publication(client: &Client, publication: &str) -> Result<Vec<
          ORDER BY n.nspname, c.relname"
     );
     let rows = read_rows(client, &query, |row| match row {
-        [None, None, _, _] => Some(None),
-        [Some(schema), Some(name), blocker, index] => {
+        [None, None, _] => Some(None),
+        [Some(schema), Some(name), blocker] => {
             let table = TableRef::new(schema.as_str(), name.as_str());
             let rejection_reason = match blocker.as_deref() {
                 Some("columns") => Some(
@@ -542,15 +524,8 @@ async fn discover_publication(client: &Client, publication: &str) -> Result<Vec<
                     }
                     .to_string(),
                 ),
-                Some("identity") => Some(format!("No {IDENTITY}")),
                 Some(_) => return None,
-                None => index.as_ref().map(|index| {
-                    Error::ReplicaIdentityIndex {
-                        table: table.to_string(),
-                        index: index.clone(),
-                    }
-                    .to_string()
-                }),
+                None => None,
             };
             Some(Some(DiscoveredTable {
                 table,

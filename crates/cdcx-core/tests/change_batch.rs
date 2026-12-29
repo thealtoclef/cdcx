@@ -189,13 +189,20 @@ fn change_batch_marks_the_row_identity_columns_in_their_field_metadata() {
 }
 
 #[test]
-fn change_batch_rejects_a_table_without_row_identity_or_one_past_its_columns() {
+fn change_batch_marks_no_column_of_a_table_without_row_identity() {
     let table = TableRef::new("public", "orders");
 
-    let none = ChangeBatch::try_new(table.clone(), two_columns(), one_insert(), &[], 10u64).unwrap_err();
+    let batch = ChangeBatch::try_new(table, two_columns(), one_insert(), &[], 10u64).unwrap();
+
+    assert!(identity_columns(&batch.batch().schema()).is_empty());
+}
+
+#[test]
+fn change_batch_rejects_a_row_identity_past_its_columns() {
+    let table = TableRef::new("public", "orders");
+
     let past = ChangeBatch::try_new(table, two_columns(), one_insert(), &[2], 10u64).unwrap_err();
 
-    assert!(matches!(none, Error::NoRowIdentity { .. }), "{none}");
     assert!(matches!(past, Error::IdentityColumnMissing { column: 2, .. }), "{past}");
 }
 
