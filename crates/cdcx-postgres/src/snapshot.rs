@@ -27,8 +27,8 @@ const SNAPSHOT_TIME_QUERY: &str = "SELECT (EXTRACT(EPOCH FROM now()) * 1000000):
 /// Pages at the start of a table whose rows planning counts, to size chunks of pages: a bounded read of 256 KiB at
 /// the default block size.
 const SAMPLED_PAGES: u64 = 32;
-/// The most pages one statement of a chunk of pages reads, however sparse they are.
-const MAX_STEP_PAGES: u64 = 1 << 16;
+/// The bytes of a page at the default block size, which caps a range of pages at a batch's bytes of them.
+const PAGE_BYTES: u64 = 8192;
 
 /// A table's snapshot to plan.
 #[derive(Debug, Clone)]
@@ -921,16 +921,16 @@ impl PostgresSnapshot {
             bytes += buffer.bytes() as u64;
             self.queued.push_back(buffer.finish((), &mut self.altered)?);
         }
-        let pages = to - next;
-        let step = match read {
-            0 => step.saturating_mul(2),
-            _ => {
-                let by_rows = self.batch_rows as u64 * pages / read;
-                let by_bytes = (self.batch_bytes as u64 * pages).checked_div(bytes).unwrap_or(by_rows);
-                by_rows.min(by_bytes)
-            }
-        }
-        .clamp(1, MAX_STEP_PAGES);
+        let step = size_next_step(
+            PageRange {
+                step,
+                pages: to - next,
+                read,
+                bytes,
+            },
+            self.batch_rows,
+            self.batch_bytes,
+        );
         self.pages = Some(PageCursor { next: to, stop, step });
         Ok(())
     }
@@ -1002,9 +1002,65 @@ async fn read_columns(client: &Client, table: &TableRef) -> Result<Vec<(String, 
     .await
 }
 
+/// A range of pages just read: the pages it was sized to, the pages it held, and its rows and their bytes.
+struct PageRange {
+    step: u64,
+    pages: u64,
+    read: u64,
+    bytes: u64,
+}
+
+/// The pages of the next range: about one batch by the rows and bytes of the range read, doubled past one that held
+/// none. A range's rows are queued until it ends, so it never covers more pages than a batch's bytes fill, however
+/// sparse the ranges before it: a dense range after a long empty run stays about one batch, not millions of rows.
+fn size_next_step(range: PageRange, batch_rows: usize, batch_bytes: usize) -> u64 {
+    let PageRange {
+        step,
+        pages,
+        read,
+        bytes,
+    } = range;
+    let next = match read {
+        0 => step.saturating_mul(2),
+        _ => {
+            let by_rows = (batch_rows as u64).saturating_mul(pages) / read;
+            let by_bytes = (batch_bytes as u64)
+                .saturating_mul(pages)
+                .checked_div(bytes)
+                .unwrap_or(by_rows);
+            by_rows.min(by_bytes)
+        }
+    };
+    next.clamp(1, (batch_bytes as u64 / PAGE_BYTES).max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_a_page_range_to_one_batch_and_never_past_its_bytes_of_pages() {
+        let range = |step, pages, read, bytes| {
+            size_next_step(
+                PageRange {
+                    step,
+                    pages,
+                    read,
+                    bytes,
+                },
+                1000,
+                256 * 8192,
+            )
+        };
+        // 10 rows a page: one batch of 1,000 rows is 100 pages
+        assert_eq!(range(50, 50, 500, 1000), 100);
+        // empty pages double the range, up to the 256 pages a batch's bytes fill, however long they run
+        assert_eq!(range(16, 16, 0, 0), 32);
+        assert_eq!(range(200, 200, 0, 0), 256);
+        // a sparse range never grows past them either
+        assert_eq!(range(256, 256, 1, 10), 256);
+        assert_eq!(range(1, 1, 5000, 1 << 30), 1);
+    }
 
     fn key() -> Vec<KeyColumn> {
         vec![

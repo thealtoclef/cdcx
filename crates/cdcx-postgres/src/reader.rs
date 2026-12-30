@@ -627,7 +627,7 @@ impl PostgresReader {
                         continue;
                     };
                     tracing::info!(target: LOG_TARGET, table = %relation.table, lsn = %Lsn::from(lsn), "Read a truncate");
-                    let nulls: Vec<TupleData> = (0..relation.column_count()).map(|_| TupleData::Null).collect();
+                    let nulls: Vec<TupleData> = (0..relation.tuple_len()).map(|_| TupleData::Null).collect();
                     self.append(*rel_id, lsn, Operation::Truncate, Tuple::Row(&nulls), None)?;
                 }
             }

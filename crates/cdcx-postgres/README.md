@@ -20,7 +20,8 @@ keeping duplicates as the table holds them. Postgres refuses an update or a dele
 its replica identity is `FULL`, so under the default it only logs inserts; under `FULL` an update yields a delete of
 the whole old row before the new row. Its snapshot is split by ranges of its pages, sized by the rows on its first
 32 pages, and each chunk is read a range of pages at a time, each its own short transaction, by a TID range scan
-that reads no other page. A row an update moves to another page while its chunk is read can be read twice or not
+that reads no other page. A range covers about one batch of rows, and never more pages than `batch_bytes` fills,
+so memory stays bounded however sparse the pages before it. A row an update moves to another page while its chunk is read can be read twice or not
 at all; its change is in the stream either way. A rewrite of the table after planning (`VACUUM FULL`, `CLUSTER`,
 `TRUNCATE`, a column type change) fails its chunks, naming the storage they were planned on; plan the snapshot
 again.

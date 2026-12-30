@@ -26,7 +26,9 @@ against the table before reading:
   Planning counts the rows on the first 32 pages to size chunks of about `chunk_rows` rows, at least one page each;
   the last chunk is open at its end and stops at the pages the table has when its read starts. A chunk is read a
   range of pages at a time, each its own short read-only transaction, sized to about one batch by the ranges read
-  before and doubled past empty pages, and a range that holds more than one batch is split into several. The chunk
+  before and doubled past empty pages, but never more pages than a batch's bytes fill, as a range's rows are held
+  until it ends: a dense range after a long empty one stays about a batch. A range that holds more than one batch
+  is split into several. The chunk
   records the table's storage, the file of each leaf: a rewrite (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`, a column type
   change) moves its rows to other pages, and fails a chunk planned before it.
 - MySQL: one chunk per partition, read in one statement whose rows stream into batches through a bounded buffer.

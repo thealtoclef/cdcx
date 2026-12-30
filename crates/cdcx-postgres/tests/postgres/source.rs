@@ -254,6 +254,8 @@ async fn reads_a_publication_that_publishes_generated_columns_without_them_as_a_
     f.execute("UPDATE generated SET id = 2, label = 'b'").await;
     f.execute("DELETE FROM generated").await;
     f.execute("INSERT INTO generated (id, label) VALUES (3, 'c')").await;
+    f.execute("TRUNCATE generated").await;
+    f.execute("INSERT INTO generated (id, label) VALUES (4, 'd')").await;
     let stop = f.position().await;
 
     let (changes, _) = f.read_all(f.options(&["generated"], start, stop)).await;
@@ -267,6 +269,8 @@ async fn reads_a_publication_that_publishes_generated_columns_without_them_as_a_
             "id=2 label=b _cdc_op=update",
             "id=2 label=NULL _cdc_op=delete",
             "id=3 label=c _cdc_op=insert",
+            "id=NULL label=NULL _cdc_op=truncate",
+            "id=4 label=d _cdc_op=insert",
         ]
     );
     for batch in &changes {

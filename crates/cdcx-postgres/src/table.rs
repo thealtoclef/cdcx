@@ -192,8 +192,10 @@ impl Relation {
                 })
     }
 
-    pub(crate) fn column_count(&self) -> usize {
-        self.columns.len()
+    /// How many values a row of the stream holds: every column the Relation message lists, the generated ones a
+    /// publication publishes included, which the batches leave out.
+    pub(crate) fn tuple_len(&self) -> usize {
+        self.tuple_len
     }
 }
 
