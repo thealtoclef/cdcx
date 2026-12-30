@@ -244,7 +244,7 @@ impl SnapshotSource for KeyRanges<'_> {
     type Error = Error;
 
     async fn read_split(&mut self, _: &TableRef) -> Result<SplitBasis> {
-        Ok(self.table.split.clone())
+        read_chunk_basis(self.client, &self.table, None).await
     }
 
     async fn read_partitions(&mut self, table: &TableRef) -> Result<Vec<SnapshotPartition>> {
@@ -552,6 +552,9 @@ pub struct PostgresSnapshot {
     after: Option<Vec<String>>,
     /// a chunk of pages: the next page to read, the page it stops before and the pages its next statement reads
     pages: Option<PageCursor>,
+    /// the chunk of a partitioned table planned without leaves: the leaves it has when the chunk starts, each with
+    /// its storage then, read one after another, the one being read first
+    open_leaves: VecDeque<(Leaf, String)>,
     /// batches of the last range of pages read, which can hold more rows than one batch
     queued: VecDeque<ChangeBatch<()>>,
     /// rows the next page asks for: `batch_rows`, or fewer after a page whose values reached `batch_bytes`
@@ -616,21 +619,35 @@ impl PostgresSnapshot {
                 &options.chunk,
                 &read_chunk_basis(&client, &table, leaf_oid.as_deref()).await?,
             )?;
+            // a partitioned table planned without leaves held no rows, and its one chunk reads the leaves it has
+            // now, as a leaf attached since holds rows no change carries
+            let mut open_leaves = VecDeque::new();
+            if page_bounds.is_some() && leaf_oid.is_none() {
+                for leaf in read_leaves(&client, &options.chunk.table, &table.oid, None).await? {
+                    let storage = read_storage(&client, &leaf.oid).await?;
+                    open_leaves.push_back((leaf, storage));
+                }
+            }
+            let read_from = open_leaves
+                .front()
+                .map(|(leaf, _)| &leaf.oid)
+                .or(leaf_oid.as_ref())
+                .unwrap_or(&table.oid);
             let pages = match page_bounds {
                 Some((start, end)) => Some(PageCursor {
                     next: start.unwrap_or(0),
                     stop: match end {
                         Some(end) => end,
-                        None => read_page_count(&client, leaf_oid.as_ref().unwrap_or(&table.oid)).await?,
+                        None => read_page_count(&client, read_from).await?,
                     },
                     step: 1,
                 }),
                 None => None,
             };
-            Ok::<_, Error>((table.oid, leaf_oid, pages))
+            Ok::<_, Error>((table.oid, leaf_oid, pages, open_leaves))
         }
         .await;
-        let (oid, leaf_oid, pages) = match checked {
+        let (oid, leaf_oid, pages, open_leaves) = match checked {
             Ok(checked) => checked,
             Err(err) => {
                 disconnect(client, task).await;
@@ -655,6 +672,7 @@ impl PostgresSnapshot {
             end,
             after: None,
             pages,
+            open_leaves,
             queued: VecDeque::new(),
             page_rows: options.batch_rows,
             batch_rows: options.batch_rows,
@@ -749,7 +767,29 @@ impl PostgresSnapshot {
             None => {
                 let split = read_chunk_basis(client, &table, None).await?;
                 check_chunk_split(&self.chunk, &split)?;
-                KeyedTable { split, ..table }
+                match self.open_leaves.front() {
+                    Some((open, storage)) => {
+                        let leaf = read_leaf(client, &self.chunk.table, &table.oid, &open.partition.name).await?;
+                        // a leaf detached, dropped or rewritten since the chunk started holds other rows, or the
+                        // same rows on other pages, than the ranges read so far
+                        if leaf.oid != open.oid {
+                            return Err(partition_missing(&self.chunk.table, &open.partition.name));
+                        }
+                        let current = read_storage(client, &leaf.oid).await?;
+                        if current != *storage {
+                            return Err(Error::Core(CoreError::SnapshotKeyChanged {
+                                table: self.chunk.table.to_string(),
+                                planned: format!("pages of storage {storage} of partition {}", open.partition.name),
+                                current: format!("pages of storage {current}"),
+                            }));
+                        }
+                        KeyedTable {
+                            split: SplitBasis::Pages { storage: current },
+                            ..table.on_leaf(&leaf)
+                        }
+                    }
+                    None => KeyedTable { split, ..table },
+                }
             }
         };
         let columns = read_columns(client, &self.chunk.table).await?;
@@ -805,8 +845,9 @@ impl PostgresSnapshot {
             full = buffer.bytes() >= self.batch_bytes;
         }
         drop(rows);
+        // the second definition read checks the row identity and the storage against the chunk itself
         let (after, columns_after) = self.read_definition(client).await?;
-        if after.from != table.from || after.split != table.split || columns_after != self.columns {
+        if after.from != table.from || columns_after != self.columns {
             return Err(Error::SnapshotDefinitionChanged {
                 table: self.chunk.table.to_string(),
             });
@@ -891,7 +932,23 @@ impl PostgresSnapshot {
             let Some(client) = self.client.take() else {
                 return Ok(None);
             };
-            if self.pages.as_ref().is_none_or(|pages| pages.next >= pages.stop) {
+            let read = self.pages.as_ref().is_none_or(|pages| pages.next >= pages.stop);
+            if read && self.open_leaves.len() > 1 {
+                // the next leaf, to the pages it has when its read starts
+                self.open_leaves.pop_front();
+                let next = match self.open_leaves.front() {
+                    Some((leaf, _)) => read_page_count(&client, &leaf.oid).await,
+                    None => Ok(0),
+                };
+                self.client = Some(client);
+                self.pages = Some(PageCursor {
+                    next: 0,
+                    stop: next?,
+                    step: 1,
+                });
+                continue;
+            }
+            if read {
                 self.client = Some(client);
                 self.close().await;
                 self.log_end();
@@ -948,8 +1005,9 @@ impl PostgresSnapshot {
             }
         }
         drop(rows);
+        // the second definition read checks the row identity and the storage against the chunk itself
         let (after, columns_after) = self.read_definition(client).await?;
-        if after.from != table.from || after.split != table.split || columns_after != self.columns {
+        if after.from != table.from || columns_after != self.columns {
             self.queued.clear();
             return Err(Error::SnapshotDefinitionChanged {
                 table: self.chunk.table.to_string(),

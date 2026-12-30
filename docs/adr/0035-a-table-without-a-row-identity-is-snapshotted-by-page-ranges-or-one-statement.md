@@ -33,7 +33,12 @@ against the table before reading:
   dense range after a long empty one stays about a batch. A range that holds more than one batch is split into
   several. The chunk records its storage, the file of the table or of the leaf it reads: a rewrite (`VACUUM FULL`,
   `CLUSTER`, `TRUNCATE`, a column type change) moves its rows to other pages, and fails a chunk planned before it,
-  while a leaf added, dropped or rewritten leaves the chunks of every other leaf valid.
+  while a leaf added, dropped or rewritten leaves the chunks of every other leaf valid. A partitioned table planned
+  without leaves held no rows, and its one chunk reads the leaves it has when the chunk starts, one after another,
+  each checked between ranges to still be the leaf and storage it was: a table attached as a leaf since holds rows
+  no change carries, which Debezium and Flink CDC read the same way, through the table as it is when read. A table
+  attached to a partitioned table planned with leaves is in no chunk, as for a table with a key: a new snapshot
+  reads it.
 - MySQL: one chunk per partition, read in one statement whose rows stream into batches through a bounded buffer.
   MySQL gives a row no address to range over. An index that does not identify a row could split the table by its
   values, but they repeat, so each bound would have to hold every row of its value, pages would have to end

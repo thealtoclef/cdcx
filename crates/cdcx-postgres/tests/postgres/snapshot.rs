@@ -391,6 +391,33 @@ async fn reads_a_leaf_s_page_range_chunks_while_another_leaf_is_added_or_rewritt
 }
 
 #[tokio::test]
+async fn reads_the_partitions_a_table_planned_without_any_has_when_its_chunk_runs() {
+    let f = Fixture::new(
+        "bare_parent",
+        &[
+            "CREATE TABLE bare_parent (id int, region text) PARTITION BY LIST (region)",
+            "CREATE TABLE bare_parent_eu (id int, region text)",
+            "INSERT INTO bare_parent_eu SELECT i, 'eu' FROM generate_series(1, 300) i",
+        ],
+    )
+    .await;
+    let [chunk] = f.plan("bare_parent", 100).await.try_into().unwrap();
+    // an attached table's rows were never changes of the table, so only its snapshot reads them; a partition
+    // created since holds rows a snapshot read now reads as well, as any open chunk does
+    f.execute("ALTER TABLE bare_parent ATTACH PARTITION bare_parent_eu FOR VALUES IN ('eu')")
+        .await;
+    f.execute("CREATE TABLE bare_parent_us PARTITION OF bare_parent FOR VALUES IN ('us')")
+        .await;
+    f.execute("INSERT INTO bare_parent SELECT i, 'us' FROM generate_series(301, 400) i")
+        .await;
+
+    let batches = f.read_chunk(chunk, 50, MAX_BATCH_BYTES).await;
+
+    assert_eq!(ids(&batches), (1..=400).collect::<Vec<_>>());
+    assert!(batches.iter().all(|batch| batch.batch().num_rows() <= 50));
+}
+
+#[tokio::test]
 async fn fails_to_read_a_page_range_chunk_once_the_table_was_rewritten() {
     let f = Fixture::new(
         "rewritten",
