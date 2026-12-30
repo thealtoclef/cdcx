@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crate::{ChangeBatch, Error, Result};
+use crate::{ChangeBatch, Error, Result, TableRef};
 
 /// The most value bytes a batch buffers. Arrow's `Utf8`, `Binary` and `List` columns address their values with
 /// 32-bit offsets, so a column holds less than 2 GiB; a batch flushed once it reaches 1 GiB stays below that limit
@@ -114,21 +115,22 @@ mod tests {
     fn counts_altered_values_once_per_table_column_and_reason() {
         let mut altered = AlteredValues::default();
 
-        altered.count(&"shop.orders", "due", "zero date");
-        altered.count(&"shop.orders", "due", "zero date");
-        altered.count(&"shop.orders", "note", "invalid text");
+        let orders = TableRef::new("shop", "orders");
+        altered.count(&orders, "due", "zero date");
+        altered.count(&orders, "due", "zero date");
+        altered.count(&orders, "note", "invalid text");
 
         assert_eq!(
             altered.iter().collect::<Vec<_>>(),
             vec![
                 AlteredColumn {
-                    table: "shop.orders",
+                    table: &orders,
                     column: "due",
                     reason: "zero date",
                     count: 2
                 },
                 AlteredColumn {
-                    table: "shop.orders",
+                    table: &orders,
                     column: "note",
                     reason: "invalid text",
                     count: 1
@@ -189,28 +191,36 @@ impl ReadTally {
 /// source's data is not cdcx's to fix, so such a value never fails a read.
 #[derive(Debug, Default)]
 pub struct AlteredValues {
-    counts: std::collections::BTreeMap<(String, String, &'static str), u64>,
+    /// counts by table, column and reason; a value counted again for one of them allocates nothing
+    counts: BTreeMap<TableRef, BTreeMap<String, BTreeMap<&'static str, u64>>>,
 }
 
 impl AlteredValues {
     /// Counts one value of `column` of `table` read other than as written, for `reason`.
-    pub fn count(&mut self, table: &impl std::fmt::Display, column: &str, reason: &'static str) {
-        *self
-            .counts
-            .entry((table.to_string(), column.to_owned(), reason))
-            .or_default() += 1;
+    pub fn count(&mut self, table: &TableRef, column: &str, reason: &'static str) {
+        let columns = match self.counts.get_mut(table) {
+            Some(columns) => columns,
+            None => self.counts.entry(table.clone()).or_default(),
+        };
+        let reasons = match columns.get_mut(column) {
+            Some(reasons) => reasons,
+            None => columns.entry(column.to_owned()).or_default(),
+        };
+        *reasons.entry(reason).or_default() += 1;
     }
 
     /// Each table, column and reason counted, with its count, in that order.
     pub fn iter(&self) -> impl Iterator<Item = AlteredColumn<'_>> {
-        self.counts
-            .iter()
-            .map(|((table, column, reason), &count)| AlteredColumn {
-                table,
-                column,
-                reason,
-                count,
+        self.counts.iter().flat_map(|(table, columns)| {
+            columns.iter().flat_map(move |(column, reasons)| {
+                reasons.iter().map(move |(&reason, &count)| AlteredColumn {
+                    table,
+                    column,
+                    reason,
+                    count,
+                })
             })
+        })
     }
 }
 
@@ -235,7 +245,7 @@ macro_rules! warn_altered {
 /// The values of one column a read altered for one reason.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AlteredColumn<'a> {
-    pub table: &'a str,
+    pub table: &'a TableRef,
     pub column: &'a str,
     pub reason: &'static str,
     pub count: u64,
