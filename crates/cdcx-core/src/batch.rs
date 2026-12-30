@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crate::{ChangeBatch, Error, Result, TableRef};
+use crate::{ChangeBatch, Error, Operation, Result, TableRef};
 
 /// The most value bytes a batch buffers. Arrow's `Utf8`, `Binary` and `List` columns address their values with
 /// 32-bit offsets, so a column holds less than 2 GiB; a batch flushed once it reaches 1 GiB stays below that limit
@@ -109,6 +109,18 @@ mod tests {
         assert!(failure.record(&Err::<(), ()>(())));
         assert!(!failure.record(&Ok::<(), ()>(())));
         assert_eq!(failure.check(|| "failed"), Err("failed"));
+    }
+
+    #[test]
+    fn counts_rows_without_an_identity_per_table_but_no_truncate() {
+        let mut unidentified = UnidentifiedRows::default();
+        let orders = TableRef::new("shop", "orders");
+
+        unidentified.count(&orders, Operation::Delete);
+        unidentified.count(&orders, Operation::Update);
+        unidentified.count(&orders, Operation::Truncate);
+
+        assert_eq!(unidentified.iter().collect::<Vec<_>>(), [(&orders, 2)]);
     }
 
     #[test]
@@ -237,6 +249,51 @@ macro_rules! warn_altered {
                 count = column.count,
                 "{}",
                 column.reason
+            );
+        }
+    };
+}
+
+/// Rows of each table a read yielded without a row identity because the identity they were written under cannot be
+/// told, such as before a change of the key the read cannot undo, for one warning per table when it ends: a caller
+/// merging the table on its key must append them.
+#[derive(Debug, Default)]
+pub struct UnidentifiedRows {
+    counts: BTreeMap<TableRef, u64>,
+}
+
+impl UnidentifiedRows {
+    /// Counts one row of `table` yielded without its identity; a truncate holds no row, so it is not counted.
+    pub fn count(&mut self, table: &TableRef, operation: Operation) {
+        if operation == Operation::Truncate {
+            return;
+        }
+        match self.counts.get_mut(table) {
+            Some(count) => *count += 1,
+            None => {
+                self.counts.insert(table.clone(), 1);
+            }
+        }
+    }
+
+    /// Each table counted, with its rows, in table order.
+    pub fn iter(&self) -> impl Iterator<Item = (&TableRef, u64)> {
+        self.counts.iter().map(|(table, &rows)| (table, rows))
+    }
+}
+
+/// Warns once per table of the rows an [`UnidentifiedRows`] counted, under the engine's target.
+#[macro_export]
+macro_rules! warn_unidentified {
+    ($target:expr, $unidentified:expr) => {
+        for (table, rows) in $unidentified.iter() {
+            ::tracing::warn!(
+                target: $target,
+                %table,
+                rows,
+                "Rows written before a change of the table's row identity that the read cannot undo were read \
+                 without a row identity, as which columns identified a row then is unknown; append them, or take \
+                 a new snapshot of the table"
             );
         }
     };

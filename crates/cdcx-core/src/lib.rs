@@ -18,7 +18,9 @@ pub mod relations;
 pub mod snapshot;
 pub mod types;
 
-pub use batch::{AlteredColumn, AlteredValues, BatchSize, BatchStream, Failure, MAX_BATCH_BYTES, ReadTally};
+pub use batch::{
+    AlteredColumn, AlteredValues, BatchSize, BatchStream, Failure, MAX_BATCH_BYTES, ReadTally, UnidentifiedRows,
+};
 pub use change::{
     COMMIT_TIMESTAMP_COLUMN, ChangeBatch, ChangeColumns, ChangeColumnsBuilder, IDENTITY_METADATA, OPERATION_COLUMN,
     Operation, POSITION_COLUMN, RESERVED_COLUMN_PREFIX, TableRef, UNAVAILABLE_COLUMN, identity_columns,
