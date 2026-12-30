@@ -21,7 +21,7 @@ use super::session::{
     read_identity, read_table_oids, read_type_catalog, simple_query,
 };
 use super::table::{Relation, RowChange, TableBuffer, Tuple};
-use super::types::{TypeCatalog, warn_altered};
+use super::types::TypeCatalog;
 use cdcx_core::{
     AlteredValues, BatchSize, BatchStream, ChangeBatch, Failure, Operation, ReadTally, RelationMap, TableRef,
 };
@@ -427,7 +427,7 @@ impl PostgresReader {
                 // `None` without ending the read again
                 self.close().await;
                 self.stopping = false;
-                warn_altered(&self.altered);
+                cdcx_core::warn_altered!(LOG_TARGET, self.altered);
                 for (table, count) in &self.unkeyed {
                     tracing::warn!(
                         target: LOG_TARGET,

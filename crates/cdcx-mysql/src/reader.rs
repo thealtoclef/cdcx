@@ -23,7 +23,7 @@ use crate::session::{
     read_binlog_ends, read_position, read_relations, read_server_uuid, read_status,
 };
 use crate::table::{Relation, TableBuffer};
-use crate::types::{Altered, Cell, Charset, row_size, warn_altered};
+use crate::types::{Altered, Cell, Charset, row_size};
 use crate::xa::{
     TransactionAt, XaEvent, XaStatement, XaStep, match_commits, read_xa_prepare, read_xa_statement, take_prepares,
 };
@@ -770,7 +770,7 @@ impl MysqlReader {
                  their rows are not in the binlog; take a new snapshot of the tables they changed"
             );
         }
-        warn_altered(&self.altered);
+        cdcx_core::warn_altered!(LOG_TARGET, self.altered);
         tracing::info!(
             target: LOG_TARGET,
             position = %self.resume(),

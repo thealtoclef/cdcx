@@ -18,7 +18,6 @@ use cdcx_core::{
     require_page_bound, size_next_page,
 };
 
-use crate::types::warn_altered;
 use crate::{Error, LOG_TARGET, Lsn, Result};
 
 /// `_cdc_position` of a snapshot row: before every change, so a change row for the same key sorts after it.
@@ -680,7 +679,7 @@ impl PostgresSnapshot {
     }
 
     fn log_end(&self) {
-        warn_altered(&self.altered);
+        cdcx_core::warn_altered!(LOG_TARGET, self.altered);
         tracing::info!(
             target: LOG_TARGET,
             table = %self.chunk.table,

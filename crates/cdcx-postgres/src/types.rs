@@ -73,13 +73,12 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
 use arrow_schema::ArrowError;
+use cdcx_core::ColumnType;
 use cdcx_core::types::{TIMESTAMP_ZONE, cast_text, decode_hex, decode_uuids};
-use cdcx_core::{AlteredValues, ColumnType};
 
 use super::Lsn;
 use super::array::{ArrayError, split_array};
 use super::datetime::{is_past_micros_range, parse_date, parse_time, parse_timestamp};
-use crate::LOG_TARGET;
 
 /// `money` text with `lc_monetary=C` always has two fractional digits
 const MONEY_SCALE: u32 = 2;
@@ -229,20 +228,6 @@ impl PgScalar {
             }
             _ => cast_text(values, &data_type()?),
         }
-    }
-}
-
-/// Warns once per table, column and reason of the values a read or a snapshot chunk read as null, naming no value.
-pub(crate) fn warn_altered(altered: &AlteredValues) {
-    for column in altered.iter() {
-        tracing::warn!(
-            target: LOG_TARGET,
-            table = %column.table,
-            column = %column.column,
-            count = column.count,
-            "{}",
-            column.reason
-        );
     }
 }
 

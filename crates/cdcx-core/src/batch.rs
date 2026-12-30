@@ -214,6 +214,24 @@ impl AlteredValues {
     }
 }
 
+/// Warns once per table, column and reason of the values an [`AlteredValues`] counted, naming no value, under
+/// the engine's target: `tracing` takes a target only as a constant, so this expands in each engine.
+#[macro_export]
+macro_rules! warn_altered {
+    ($target:expr, $altered:expr) => {
+        for column in $altered.iter() {
+            ::tracing::warn!(
+                target: $target,
+                table = %column.table,
+                column = %column.column,
+                count = column.count,
+                "{}",
+                column.reason
+            );
+        }
+    };
+}
+
 /// The values of one column a read altered for one reason.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AlteredColumn<'a> {

@@ -55,15 +55,14 @@ use arrow_array::builder::{
 };
 use arrow_array::{ArrayRef, StringArray};
 use arrow_schema::ArrowError;
+use cdcx_core::ColumnType;
 use cdcx_core::types::{TIMESTAMP_ZONE, cast_text};
-use cdcx_core::{AlteredValues, ColumnType};
 use encoding_rs::Encoding;
 use mysql_async::Value;
 use mysql_async::binlog::jsonb::{JsonContainer, JsonDom, JsonNumber, JsonScalar};
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::consts::ColumnType as BinlogType;
 
-use crate::LOG_TARGET;
 use crate::json_diff::JsonEdit;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -254,20 +253,6 @@ impl Charset {
                 Altered::UndecodedCharset,
             ),
         }
-    }
-}
-
-/// Warns once per table, column and reason of the values a read or a snapshot chunk altered, naming no value.
-pub(crate) fn warn_altered(altered: &AlteredValues) {
-    for column in altered.iter() {
-        tracing::warn!(
-            target: LOG_TARGET,
-            table = %column.table,
-            column = %column.column,
-            count = column.count,
-            "{}",
-            column.reason
-        );
     }
 }
 

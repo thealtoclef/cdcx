@@ -18,7 +18,7 @@ use crate::session::{
     read_table, required, text, unexpected,
 };
 use crate::table::{Relation, TableBuffer};
-use crate::types::{Cell, Source, warn_altered};
+use crate::types::{Cell, Source};
 use crate::{Error, LOG_TARGET, Result};
 
 /// A snapshot row's position: before every change.
@@ -530,7 +530,7 @@ impl MysqlSnapshot {
     }
 
     fn log_end(&self) {
-        warn_altered(&self.altered);
+        cdcx_core::warn_altered!(LOG_TARGET, self.altered);
         tracing::info!(
             target: LOG_TARGET,
             table = %self.chunk.table,
