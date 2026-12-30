@@ -353,16 +353,13 @@ fn parse_number(query: &str, text: &str) -> Result<u64> {
     })
 }
 
-/// The storage of a table's or a leaf's rows: its file, or for a partitioned table the file of each leaf, in OID
-/// order, none while it has no leaf. A rewrite (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`, a column type change) moves
-/// the rows to a new file, on other pages than a plan of the old one named, and a leaf attached to a partitioned
-/// table planned without one holds rows its one chunk would not read.
+/// The storage of a table's or a leaf's rows: its file, none for a partitioned table, whose leaves hold its rows. A
+/// rewrite (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`, a column type change) moves the rows to a new file, on other pages
+/// than a plan of the old one named. Another leaf added, dropped or rewritten leaves it as it was.
 async fn read_storage(client: &Client, oid: &str) -> Result<String> {
-    // the partition tree of a table that is not partitioned is empty
-    let oid = quote_literal(oid);
     let query = format!(
-        "SELECT coalesce((SELECT string_agg(coalesce(pg_relation_filenode(t.relid)::text, '-'), ',' ORDER BY t.relid) \
-         FROM pg_partition_tree({oid}::oid) t WHERE t.isleaf), pg_relation_filenode({oid}::oid)::text, '')"
+        "SELECT coalesce(pg_relation_filenode({}::oid)::text, '')",
+        quote_literal(oid)
     );
     query_value(client, &query).await
 }
@@ -505,7 +502,7 @@ async fn read_keyed_table(client: &Client, table: &TableRef) -> Result<KeyedTabl
         .collect();
     let split = match key.is_empty() {
         false => SplitBasis::Identity(key),
-        // each chunk records the storage of what it reads, read apart for the table or the leaf
+        // each chunk records the storage of what it reads, the table or a leaf, which `read_chunk_basis` fills in
         true => SplitBasis::Pages { storage: String::new() },
     };
     Ok(KeyedTable { oid, from, split })
@@ -742,12 +739,17 @@ impl PostgresSnapshot {
                 if Some(&leaf.oid) != self.leaf_oid.as_ref() {
                     return Err(partition_missing(&self.chunk.table, &partition.name));
                 }
-                check_chunk_split(&self.chunk, &read_chunk_basis(client, &table, Some(&leaf.oid)).await?)?;
-                table.on_leaf(&leaf)
+                let split = read_chunk_basis(client, &table, Some(&leaf.oid)).await?;
+                check_chunk_split(&self.chunk, &split)?;
+                KeyedTable {
+                    split,
+                    ..table.on_leaf(&leaf)
+                }
             }
             None => {
-                check_chunk_split(&self.chunk, &read_chunk_basis(client, &table, None).await?)?;
-                table
+                let split = read_chunk_basis(client, &table, None).await?;
+                check_chunk_split(&self.chunk, &split)?;
+                KeyedTable { split, ..table }
             }
         };
         let columns = read_columns(client, &self.chunk.table).await?;
