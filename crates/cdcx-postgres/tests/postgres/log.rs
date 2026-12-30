@@ -186,3 +186,37 @@ async fn warns_once_of_changes_read_without_an_identity_since_its_column_was_ren
         "{warnings:#?}"
     );
 }
+
+#[tokio::test]
+async fn counts_no_truncate_among_the_rows_read_without_an_identity() {
+    let f = Fixture::new(
+        "renamed_truncated",
+        &[
+            "CREATE TABLE renamed_truncated (id int PRIMARY KEY, label text)",
+            "ALTER TABLE renamed_truncated REPLICA IDENTITY FULL",
+            "INSERT INTO renamed_truncated VALUES (1, 'a')",
+        ],
+    )
+    .await;
+    f.publish(&["renamed_truncated"]).await;
+    let start = f.position().await;
+    f.execute("UPDATE renamed_truncated SET label = 'b'").await;
+    f.execute("TRUNCATE renamed_truncated").await;
+    f.execute("ALTER TABLE renamed_truncated RENAME COLUMN id TO order_id")
+        .await;
+    let stop = f.position().await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["renamed_truncated"], start, stop)).await;
+
+    // the update's delete and new row, not the truncate
+    let warnings: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(" WARN "))
+        .collect();
+    assert!(
+        matches!(warnings.as_slice(), [line] if line.contains("rows=2")),
+        "{warnings:#?}"
+    );
+}

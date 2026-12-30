@@ -244,3 +244,18 @@ async fn warns_once_of_rows_read_without_an_identity_since_the_identity_changed(
         "{warnings:#?}"
     );
 }
+
+#[tokio::test]
+async fn warns_of_no_rows_without_an_identity_for_a_table_that_never_had_one() {
+    let f = Fixture::new(&["CREATE TABLE plain_heap (id int, note varchar(10), KEY by_id (id))"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute("INSERT INTO plain_heap VALUES (1, 'a')").await;
+    f.execute("DROP INDEX by_id ON plain_heap").await;
+    f.execute("ALTER TABLE plain_heap MODIFY note varchar(20)").await;
+    let stop = f.position(PositionKind::File).await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["plain_heap"], start, stop)).await;
+
+    assert_eq!(captured.warnings(), Vec::<String>::new());
+}

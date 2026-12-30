@@ -18,7 +18,7 @@ pub(crate) struct Relation {
     pub(crate) key: Vec<usize>,
     /// whether the row identity is the primary key, rather than a unique index the server uses in its place
     pub(crate) primary_key: bool,
-    /// whether the table had a row identity that undoing a later DDL could not tell, so its rows carry none
+    /// whether the table's later definition has a row identity its rows before a DDL could not be read with
     pub(crate) identity_unknown: bool,
 }
 

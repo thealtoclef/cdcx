@@ -446,9 +446,9 @@ impl PostgresReader {
                         target: LOG_TARGET,
                         %table,
                         rows = count,
-                        "Changes written before a column of the table's row identity was renamed or dropped were \
-                         read without a row identity, as which columns identified a row then is unknown; append \
-                         them, or take a new snapshot of the table"
+                        "Changes written before the table's row identity named a column they lack, as one renamed or \
+                         added to the key since, were read without a row identity, as which columns identified a row \
+                         then is unknown; append them, or take a new snapshot of the table"
                     );
                 }
                 tracing::info!(
@@ -688,7 +688,7 @@ impl PostgresReader {
             *self.unkeyed.entry(relation.table.clone()).or_default() += 1;
             return Ok(());
         }
-        if relation.identity_unknown() {
+        if relation.identity_unknown() && operation != Operation::Truncate {
             *self.unidentified.entry(relation.table.clone()).or_default() += 1;
         }
         let position = self.position;

@@ -261,10 +261,11 @@ fn undo_identity_change(relation: &mut Relation, change: &IdentityChange) {
     }
 }
 
-/// Reads the rows before a DDL without an identity, since which one they had is unknown: even a later definition
-/// without one may follow a DDL that dropped it.
+/// Reads the rows before a DDL without an identity, since which one they had is unknown. Only a table that has an
+/// identity in its later definition is marked, for a warning: a caller merging its later rows must append these,
+/// while a table without one in its later definition is appended throughout. Undoing several DDLs keeps the mark.
 fn forget_identity(relation: &mut Relation) {
-    relation.identity_unknown = true;
+    relation.identity_unknown |= !relation.key.is_empty();
     relation.key.clear();
     relation.primary_key = false;
 }
