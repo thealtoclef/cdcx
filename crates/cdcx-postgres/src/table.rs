@@ -27,6 +27,8 @@ pub(crate) struct Relation {
     /// values in a row the stream sends, which holds generated columns the relation leaves out when the
     /// publication publishes them
     tuple_len: usize,
+    /// whether the table has a row identity the relation could not name, so its rows are read without one
+    identity_unknown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +107,7 @@ impl Relation {
             columns,
             key: Vec::new(),
             tuple_len: body.columns().len(),
+            identity_unknown: false,
         })
     }
 
@@ -143,6 +146,7 @@ impl Relation {
         Ok(Self {
             table,
             tuple_len: columns.len(),
+            identity_unknown: false,
             columns,
             key: Vec::new(),
         })
@@ -172,8 +176,14 @@ impl Relation {
             .iter()
             .map(|name| self.columns.iter().position(|column| column.name == *name))
             .collect();
+        self.identity_unknown = positions.is_none();
         self.key = positions.unwrap_or_default();
         self
+    }
+
+    /// Whether the table's row identity names a column the relation lacks, so its rows carry no identity.
+    pub(crate) fn identity_unknown(&self) -> bool {
+        self.identity_unknown
     }
 
     /// Whether an update of a table logging full old rows yields the old row's delete: it moved the row to another

@@ -95,6 +95,7 @@ could merge distinct rows, while rows without one are all kept.
   appends them, keeping duplicates as the source holds them. No table is rejected for its key.
 - The identity can change between reads, as a key is added, dropped or replaced; each batch carries the identity
   the source has then, and the caller, which keeps state, sees the change. Within one read, the rows before a
-  change of the identity that cannot be undone carry none rather than the identity after it.
+  change of the identity that cannot be undone carry none rather than the identity after it, and the read warns
+  once per table with their count, as a caller merging the table must append them.
 - A caller reads the merge key from each batch's schema, so a pipeline over many tables needs no per-table
   configuration.

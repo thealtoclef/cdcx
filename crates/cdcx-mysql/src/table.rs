@@ -18,6 +18,8 @@ pub(crate) struct Relation {
     pub(crate) key: Vec<usize>,
     /// whether the row identity is the primary key, rather than a unique index the server uses in its place
     pub(crate) primary_key: bool,
+    /// whether the table had a row identity that undoing a later DDL could not tell, so its rows carry none
+    pub(crate) identity_unknown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

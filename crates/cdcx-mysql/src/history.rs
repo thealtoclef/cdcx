@@ -261,7 +261,10 @@ fn undo_identity_change(relation: &mut Relation, change: &IdentityChange) {
     }
 }
 
+/// Reads the rows before a DDL without an identity, since which one they had is unknown: even a later definition
+/// without one may follow a DDL that dropped it.
 fn forget_identity(relation: &mut Relation) {
+    relation.identity_unknown = true;
     relation.key.clear();
     relation.primary_key = false;
 }
@@ -291,6 +294,7 @@ mod tests {
                 .collect(),
             key: vec![0],
             primary_key: true,
+            identity_unknown: false,
         })
     }
 

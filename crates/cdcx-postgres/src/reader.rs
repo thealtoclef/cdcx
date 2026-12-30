@@ -272,6 +272,8 @@ pub struct PostgresReader {
     altered: AlteredValues,
     /// per table, the deletes and key changes whose old key lacked the table's key, which the read passed over
     unkeyed: BTreeMap<TableRef, u64>,
+    /// rows of each table read without a row identity, since the identity names a column its rows then lacked
+    unidentified: BTreeMap<TableRef, u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -368,6 +370,7 @@ impl PostgresReader {
             tally: ReadTally::start(),
             altered: AlteredValues::default(),
             unkeyed: BTreeMap::new(),
+            unidentified: BTreeMap::new(),
         })
     }
 
@@ -436,6 +439,16 @@ impl PostgresReader {
                         "Deletes or key changes from a partition whose replica identity is not its table's key \
                          carried no key of the table, so they were not read; take a new snapshot of the table to \
                          remove the rows they deleted"
+                    );
+                }
+                for (table, count) in &self.unidentified {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        %table,
+                        rows = count,
+                        "Changes written before a column of the table's row identity was renamed or dropped were \
+                         read without a row identity, as which columns identified a row then is unknown; append \
+                         them, or take a new snapshot of the table"
                     );
                 }
                 tracing::info!(
@@ -674,6 +687,9 @@ impl PostgresReader {
         {
             *self.unkeyed.entry(relation.table.clone()).or_default() += 1;
             return Ok(());
+        }
+        if relation.identity_unknown() {
+            *self.unidentified.entry(relation.table.clone()).or_default() += 1;
         }
         let position = self.position;
         let buffer = &mut self

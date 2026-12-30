@@ -417,6 +417,7 @@ pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Rel
         columns,
         key,
         primary_key,
+        identity_unknown: false,
     };
     Ok((relation, split))
 }

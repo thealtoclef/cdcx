@@ -221,3 +221,26 @@ async fn warns_of_zero_dates_in_the_old_row_an_update_of_a_table_without_a_key_d
         "{warnings:#?}"
     );
 }
+
+#[tokio::test]
+async fn warns_once_of_rows_read_without_an_identity_since_the_identity_changed() {
+    let f = Fixture::new(&["CREATE TABLE swapped_key (id int PRIMARY KEY, code int NOT NULL)"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute("INSERT INTO swapped_key VALUES (1, 10)").await;
+    f.execute("UPDATE swapped_key SET code = 11").await;
+    f.execute("ALTER TABLE swapped_key DROP PRIMARY KEY, ADD PRIMARY KEY (code)")
+        .await;
+    f.execute("INSERT INTO swapped_key VALUES (2, 20)").await;
+    let stop = f.position(PositionKind::File).await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["swapped_key"], start, stop)).await;
+
+    // the insert, and the update's delete and new row, written before the key changed
+    let warnings = captured.warnings();
+    assert!(
+        matches!(warnings.as_slice(), [line] if line.contains("table=test.swapped_key") && line.contains("rows=3")
+            && line.contains("without a row identity")),
+        "{warnings:#?}"
+    );
+}

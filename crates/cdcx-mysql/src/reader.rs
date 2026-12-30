@@ -157,6 +157,8 @@ pub struct MysqlReader {
     statement_changes: (u64, Option<String>),
     /// values read other than as the source wrote them, for one warning per table, column and reason at the end
     altered: AlteredValues,
+    /// rows of each table read without a row identity, since undoing a later DDL could not tell the one it had
+    unidentified: BTreeMap<TableRef, u64>,
 }
 
 /// Rebuilds each JSON value of an after image that a partial update wrote as edits, from the before image's
@@ -350,6 +352,7 @@ impl MysqlReader {
             tally: ReadTally::start(),
             statement_changes: (0, None),
             altered: AlteredValues::default(),
+            unidentified: BTreeMap::new(),
         })
     }
 
@@ -771,6 +774,15 @@ impl MysqlReader {
             );
         }
         cdcx_core::warn_altered!(LOG_TARGET, self.altered);
+        for (table, count) in &self.unidentified {
+            tracing::warn!(
+                target: LOG_TARGET,
+                %table,
+                rows = count,
+                "Rows written before a DDL that changed the table's row identity were read without a row identity, \
+                 as which columns identified a row then is unknown; append them, or take a new snapshot of the table"
+            );
+        }
         tracing::info!(
             target: LOG_TARGET,
             position = %self.resume(),
@@ -941,6 +953,9 @@ impl MysqlReader {
         position: u64,
         row: Vec<Option<Cell>>,
     ) -> Result<()> {
+        if relation.identity_unknown && operation != Operation::Truncate {
+            *self.unidentified.entry(table.clone()).or_default() += 1;
+        }
         // a changed table definition starts a new batch with the new schema
         if self
             .buffers

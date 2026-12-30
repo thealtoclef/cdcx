@@ -153,3 +153,36 @@ async fn warns_once_per_table_of_changes_from_a_partition_that_carried_no_key_of
         "{warnings:#?}"
     );
 }
+
+#[tokio::test]
+async fn warns_once_of_changes_read_without_an_identity_since_its_column_was_renamed() {
+    let f = Fixture::new(
+        "renamed_key",
+        &[
+            "CREATE TABLE renamed_key (id int PRIMARY KEY, label text)",
+            "ALTER TABLE renamed_key REPLICA IDENTITY FULL",
+            "INSERT INTO renamed_key VALUES (1, 'a'), (2, 'a')",
+        ],
+    )
+    .await;
+    f.publish(&["renamed_key"]).await;
+    let start = f.position().await;
+    f.execute("UPDATE renamed_key SET label = 'b'").await;
+    f.execute("ALTER TABLE renamed_key RENAME COLUMN id TO order_id").await;
+    let stop = f.position().await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["renamed_key"], start, stop)).await;
+
+    // a caller merging the table must know these rows carry no key to merge on
+    let warnings: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(" WARN "))
+        .collect();
+    assert!(
+        matches!(warnings.as_slice(), [line] if line.contains("table=public.renamed_key")
+            && line.contains("rows=4") && line.contains("without a row identity")),
+        "{warnings:#?}"
+    );
+}
