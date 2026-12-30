@@ -27,11 +27,11 @@
 - **Minimal source impact**: the source serves production traffic; cdcx's effect on it stays as close to zero as
   possible. No lock beyond the share lock any plain read takes, and that only for a short statement or transaction:
   no long-running transaction, no held snapshot, nothing that holds back vacuum or makes DDL wait. Each query is
-  bounded (one index range, one page range) and runs on one backend, never a full scan where a range does, never
-  parallel query workers, never an unbounded loop of queries. The one exception is rows with nothing to range
-  over (a MySQL table without a key): they are read in one streamed statement, since reading them so is the only
-  alternative to rejecting them. The CPU and I/O of reading the data is unavoidable; anything beyond it is a
-  defect.
+  bounded (one index range, one page range, a fixed set of sampled pages) and runs on one backend, never a full
+  scan where a range does, never parallel query workers, never an unbounded loop of queries. The one exception is
+  rows with nothing to range over (a MySQL table without a key): they are read in one streamed statement, since
+  reading them so is the only alternative to rejecting them. The CPU and I/O of reading the data is unavoidable;
+  anything beyond it is a defect.
 - **Default source configuration only**: the source database is not ours to configure. Assume each engine's
   defaults, managed services' included, and never require a server setting beyond what CDC itself needs. A richer
   setting the stream shows when it is on may be used when present, never required.
