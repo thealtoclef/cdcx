@@ -95,8 +95,8 @@ pub(crate) struct Partition {
     bound: String,
 }
 
-/// What a chunk's bounds range over, as a dict: `kind` is `identity`, `index`, `pages` or `table`; `index` names the
-/// index of an `index` split and `storage` the storage of a `pages` one.
+/// What a chunk's bounds range over, as a dict: `kind` is `identity`, `pages` or `table`, and `storage` names the
+/// storage of a `pages` one.
 #[derive(IntoPyObject, FromPyObject)]
 pub(crate) struct Split {
     #[pyo3(item)]
