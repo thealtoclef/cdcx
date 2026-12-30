@@ -74,7 +74,8 @@ pub enum ChunkSplit {
 pub enum SplitBasis {
     /// ranges of the row identity's columns, in key order
     Identity(Vec<KeyColumn>),
-    /// ranges of the pages of the table, or of the partition a chunk reads, while its storage is `storage`
+    /// ranges of the pages of the table, or of the partition a chunk reads, while its storage is `storage`; planning
+    /// takes each chunk's storage from [`PageCount`], read for what the chunk reads
     Pages { storage: String },
     /// the whole table, or partition, in one statement
     Table,
@@ -101,8 +102,8 @@ impl SplitBasis {
     }
 }
 
-/// How many pages a table or partition holds, and how many rows a count of its first pages found, which sizes its
-/// chunks of pages.
+/// How many pages a table or partition holds, and how many rows a count of pages spread across it found, which sizes
+/// its chunks of pages: its first pages alone can be empty, as in a queue whose oldest rows were deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageCount {
     pub pages: u64,

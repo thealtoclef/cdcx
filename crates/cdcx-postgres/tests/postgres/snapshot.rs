@@ -391,6 +391,39 @@ async fn reads_a_leaf_s_page_range_chunks_while_another_leaf_is_added_or_rewritt
 }
 
 #[tokio::test]
+async fn fails_to_read_the_chunk_of_a_partitioned_table_planned_without_leaves_once_one_is_attached() {
+    let f = Fixture::new(
+        "bare_parent",
+        &[
+            "CREATE TABLE bare_parent (id int, region text) PARTITION BY LIST (region)",
+            "CREATE TABLE bare_parent_eu (id int, region text)",
+            "INSERT INTO bare_parent_eu VALUES (1, 'eu')",
+        ],
+    )
+    .await;
+    let [chunk] = f.plan("bare_parent", 1000).await.try_into().unwrap();
+    // an attached table's rows were never changes of the parent, so only a snapshot can read them
+    f.execute("ALTER TABLE bare_parent ATTACH PARTITION bare_parent_eu FOR VALUES IN ('eu')")
+        .await;
+
+    let options = SnapshotOptions {
+        chunk,
+        position: f.position().await,
+        position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
+        batch_rows: 10,
+        batch_bytes: MAX_BATCH_BYTES,
+    };
+    let err = PostgresSnapshot::start(&f.connection, options)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+
+    assert!(err.contains("pages of storage"), "{err}");
+}
+
+#[tokio::test]
 async fn fails_to_read_a_page_range_chunk_once_the_table_was_rewritten() {
     let f = Fixture::new(
         "rewritten",
