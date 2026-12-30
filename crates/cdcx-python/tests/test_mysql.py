@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import cdcx
 import pyarrow as pa
@@ -158,3 +159,31 @@ def test_chunks_read_in_parallel_threads_together_equal_one_serial_read(my: Mysq
         read_chunk=lambda chunk: mysql.snapshot(connection=my.connection, chunk=chunk, batch_rows=100),
         ids=range(1, 2001),
     )
+
+
+def test_ends_the_statement_of_a_table_without_a_row_identity_once_its_snapshot_is_dropped(my: Mysql) -> None:
+    my.sql(
+        "CREATE TABLE py_big_heap (id int, body text);"
+        " INSERT INTO py_big_heap WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000)"
+        " SELECT i, REPEAT('x', 1000) FROM s;" + " INSERT INTO py_big_heap SELECT id, body FROM py_big_heap;" * 6
+    )
+    fetched = (
+        "SELECT COUNT_FETCH FROM performance_schema.table_io_waits_summary_by_table"
+        " WHERE OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 'py_big_heap'"
+    )
+    before = int(my.sql(fetched))
+    [chunk] = mysql.plan_snapshot(connection=my.connection, table=("test", "py_big_heap"), chunk_rows=1000)
+    rows = mysql.snapshot(connection=my.connection, chunk=chunk, batch_rows=10)
+    next(rows)
+
+    del rows
+    running = (
+        "SELECT COUNT(*) FROM information_schema.PROCESSLIST"
+        " WHERE INFO LIKE '%py_big_heap%' AND INFO NOT LIKE '%PROCESSLIST%'"
+    )
+    deadline = time.monotonic() + 10
+    while my.sql(running) != "0":
+        assert time.monotonic() < deadline, "The dropped chunk's statement should end"
+        time.sleep(0.05)
+    # the statement ended where the caller stopped, not after reading the rest of the table's 64,000 rows
+    assert int(my.sql(fetched)) - before < 32_000
