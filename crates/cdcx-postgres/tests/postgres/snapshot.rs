@@ -328,6 +328,69 @@ async fn reads_each_leaf_of_a_partitioned_table_without_a_primary_key_by_its_pag
 }
 
 #[tokio::test]
+async fn plans_page_range_chunks_by_rows_sampled_across_the_table_not_its_head() {
+    // a queue whose oldest rows were deleted: its first pages hold no live row until vacuum reclaims them
+    let f = Fixture::new(
+        "queue",
+        &[
+            "CREATE TABLE queue (id int, body text) WITH (autovacuum_enabled = false)",
+            "INSERT INTO queue SELECT i, repeat('x', 100) FROM generate_series(1, 20000) i",
+            "DELETE FROM queue WHERE id <= 10000",
+        ],
+    )
+    .await;
+
+    let chunks = f.plan("queue", 1000).await;
+
+    // ten thousand live rows in chunks of about a thousand
+    assert!(chunks.len() >= 5, "{chunks:?}");
+}
+
+#[tokio::test]
+async fn reads_a_leaf_s_page_range_chunks_while_another_leaf_is_added_or_rewritten() {
+    let f = Fixture::new(
+        "leaves",
+        &[
+            "CREATE TABLE leaves (id int, region text) PARTITION BY LIST (region)",
+            "CREATE TABLE leaves_eu PARTITION OF leaves FOR VALUES IN ('eu')",
+            "CREATE TABLE leaves_us PARTITION OF leaves FOR VALUES IN ('us')",
+            "INSERT INTO leaves SELECT i, CASE WHEN i % 2 = 0 THEN 'eu' ELSE 'us' END FROM generate_series(1, 200) i",
+        ],
+    )
+    .await;
+    let chunks = f.plan("leaves", 1000).await;
+    f.execute("CREATE TABLE leaves_ap PARTITION OF leaves FOR VALUES IN ('ap')")
+        .await;
+    f.execute("VACUUM FULL leaves_us").await;
+
+    let chunk = |name: &str| {
+        chunks
+            .iter()
+            .find(|chunk| chunk.partition.as_ref().is_some_and(|p| p.name.ends_with(name)))
+            .unwrap()
+            .clone()
+    };
+    let eu = f.read_chunk(chunk("leaves_eu"), 1000, MAX_BATCH_BYTES).await;
+    let options = SnapshotOptions {
+        chunk: chunk("leaves_us"),
+        position: f.position().await,
+        position_wait: Duration::ZERO,
+        timeouts: SnapshotTimeouts::default(),
+        batch_rows: 10,
+        batch_bytes: MAX_BATCH_BYTES,
+    };
+    let err = PostgresSnapshot::start(&f.connection, options)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+
+    // only the rewritten leaf's chunks name storage that moved
+    assert_eq!(ids(&eu), (1..=100).map(|i| i * 2).collect::<Vec<_>>());
+    assert!(err.contains("pages of storage"), "{err}");
+}
+
+#[tokio::test]
 async fn fails_to_read_a_page_range_chunk_once_the_table_was_rewritten() {
     let f = Fixture::new(
         "rewritten",

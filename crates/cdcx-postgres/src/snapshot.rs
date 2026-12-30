@@ -24,8 +24,8 @@ use crate::{Error, LOG_TARGET, Lsn, Result};
 const SNAPSHOT_POSITION: u64 = 0;
 /// The page transaction's start time, in microseconds since the Unix epoch.
 const SNAPSHOT_TIME_QUERY: &str = "SELECT (EXTRACT(EPOCH FROM now()) * 1000000)::int8::text";
-/// Pages at the start of a table whose rows planning counts, to size chunks of pages: a bounded read of 256 KiB at
-/// the default block size.
+/// Pages spread across a table whose rows planning counts, to size chunks of pages: a bounded read of 256 KiB at the
+/// default block size.
 const SAMPLED_PAGES: u64 = 32;
 /// The bytes of a page at the default block size, which caps a range of pages at a batch's bytes of them.
 const PAGE_BYTES: u64 = 8192;
@@ -148,8 +148,8 @@ async fn read_chunk_leaf(
 /// through the key's index one chunk at a time, so each planning query reads at most `chunk_rows` index entries.
 /// A partitioned table is split along its leaf partitions, each chunk reading one leaf. The first chunk of the
 /// table, or of each leaf, is open at its start and the last at its end, so rows with keys added after planning
-/// are still read. A table without a row identity is split by ranges of its pages, sized by the rows on its first
-/// pages; its last chunk is open at its end, so pages added after planning are still read.
+/// are still read. A table without a row identity is split by ranges of its pages, sized by the rows on pages
+/// sampled across it; its last chunk is open at its end, so pages added after planning are still read.
 ///
 /// The server is the primary without synchronous replication, or a hot standby that has replayed up to `position`.
 pub async fn plan_snapshot(connection: &str, options: &PlanOptions) -> Result<Vec<SnapshotChunk>> {
@@ -305,15 +305,34 @@ impl SnapshotSource for KeyRanges<'_> {
             None => (self.table.oid.clone(), self.table.from.clone()),
         };
         let pages = read_page_count(self.client, &oid).await?;
-        // a TID range scan reads only the sampled pages
-        let query = format!("SELECT count(*)::text FROM {from} WHERE ctid < '({SAMPLED_PAGES},0)'::tid");
+        let query = build_sample_query(&from, pages);
         let sampled_rows = parse_number(&query, &query_value(self.client, &query).await?)?;
         Ok(PageCount {
             pages,
             sampled_pages: pages.min(SAMPLED_PAGES),
             sampled_rows,
+            storage: read_storage(self.client, &oid).await?,
         })
     }
+}
+
+/// The live rows on `SAMPLED_PAGES` single pages spread evenly across a table or leaf of `pages` pages, or on every
+/// page of a smaller one, each counted by a TID range scan that reads only its page. Pages spread across the table
+/// size its chunks by all of it: its first pages alone can be empty, as in a queue whose oldest rows were deleted.
+fn build_sample_query(from: &str, pages: u64) -> String {
+    let count = |start: u64, end: u64| {
+        format!("(SELECT count(*) FROM {from} WHERE ctid >= '({start},0)'::tid AND ctid < '({end},0)'::tid)")
+    };
+    let counts = match pages <= SAMPLED_PAGES {
+        true => vec![count(0, pages)],
+        false => (0..SAMPLED_PAGES)
+            .map(|index| {
+                let page = index * pages / SAMPLED_PAGES;
+                count(page, page + 1)
+            })
+            .collect(),
+    };
+    format!("SELECT ({})::text", counts.join(" + "))
 }
 
 /// The pages a table or leaf holds now, by the size of its main fork.
@@ -334,17 +353,26 @@ fn parse_number(query: &str, text: &str) -> Result<u64> {
     })
 }
 
-/// The storage of a table's rows: the file of each leaf of a partitioned table, in OID order, or of the table. A
-/// rewrite (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`, a column type change) moves the rows to a new file, on other
-/// pages than a plan of the old one named.
+/// The storage of a table's or a leaf's rows: its file, none for a partitioned table, whose leaves hold its rows. A
+/// rewrite (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`, a column type change) moves the rows to a new file, on other pages
+/// than a plan of the old one named.
 async fn read_storage(client: &Client, oid: &str) -> Result<String> {
-    // the partition tree of a table that is not partitioned is empty
-    let oid = quote_literal(oid);
     let query = format!(
-        "SELECT coalesce((SELECT string_agg(coalesce(pg_relation_filenode(t.relid)::text, '-'), ',' ORDER BY t.relid) \
-         FROM pg_partition_tree({oid}::oid) t WHERE t.isleaf), pg_relation_filenode({oid}::oid)::text, '')"
+        "SELECT coalesce(pg_relation_filenode({}::oid)::text, '')",
+        quote_literal(oid)
     );
     query_value(client, &query).await
+}
+
+/// What a chunk splits by now: a chunk of pages of a leaf by that leaf's own storage, so a change to another leaf
+/// leaves it valid.
+async fn read_chunk_basis(client: &Client, table: &KeyedTable, leaf_oid: Option<&str>) -> Result<SplitBasis> {
+    Ok(match (&table.split, leaf_oid) {
+        (SplitBasis::Pages { .. }, Some(oid)) => SplitBasis::Pages {
+            storage: read_storage(client, oid).await?,
+        },
+        (split, _) => split.clone(),
+    })
 }
 
 /// The key `chunk_rows` rows after `start` in key order, which ends the chunk that begins at `start`.
@@ -577,7 +605,6 @@ impl PostgresSnapshot {
             snapshot_session(connection, options.position, options.position_wait, options.timeouts).await?;
         let checked = async {
             let table = read_keyed_table(&client, &options.chunk.table).await?;
-            check_chunk_split(&options.chunk, &table.split)?;
             let leaf_oid = match &options.chunk.partition {
                 Some(partition) => Some(
                     read_chunk_leaf(&client, &options.chunk, partition, &table.oid)
@@ -586,6 +613,10 @@ impl PostgresSnapshot {
                 ),
                 None => None,
             };
+            check_chunk_split(
+                &options.chunk,
+                &read_chunk_basis(&client, &table, leaf_oid.as_deref()).await?,
+            )?;
             let pages = match page_bounds {
                 Some((start, end)) => Some(PageCursor {
                     next: start.unwrap_or(0),
@@ -701,7 +732,6 @@ impl PostgresSnapshot {
                 table: self.chunk.table.to_string(),
             });
         }
-        check_chunk_split(&self.chunk, &table.split)?;
         let table = match &self.chunk.partition {
             Some(partition) => {
                 let leaf = read_chunk_leaf(client, &self.chunk, partition, &table.oid).await?;
@@ -710,9 +740,13 @@ impl PostgresSnapshot {
                 if Some(&leaf.oid) != self.leaf_oid.as_ref() {
                     return Err(partition_missing(&self.chunk.table, &partition.name));
                 }
+                check_chunk_split(&self.chunk, &read_chunk_basis(client, &table, Some(&leaf.oid)).await?)?;
                 table.on_leaf(&leaf)
             }
-            None => table,
+            None => {
+                check_chunk_split(&self.chunk, &table.split)?;
+                table
+            }
         };
         let columns = read_columns(client, &self.chunk.table).await?;
         Ok((table, columns))
@@ -1037,6 +1071,18 @@ fn size_next_step(range: PageRange, batch_rows: usize, batch_bytes: usize) -> u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_single_pages_spread_across_a_table_or_every_page_of_a_small_one() {
+        let large = build_sample_query("t", 3200);
+        assert_eq!(large.matches("count(*)").count(), 32);
+        assert!(large.contains("ctid >= '(0,0)'::tid AND ctid < '(1,0)'::tid"));
+        assert!(large.contains("ctid >= '(3100,0)'::tid AND ctid < '(3101,0)'::tid"));
+        assert_eq!(
+            build_sample_query("t", 5),
+            "SELECT ((SELECT count(*) FROM t WHERE ctid >= '(0,0)'::tid AND ctid < '(5,0)'::tid))::text"
+        );
+    }
 
     #[test]
     fn sizes_a_page_range_to_one_batch_and_never_past_its_bytes_of_pages() {

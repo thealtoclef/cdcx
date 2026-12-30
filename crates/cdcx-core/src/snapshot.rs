@@ -74,7 +74,7 @@ pub enum ChunkSplit {
 pub enum SplitBasis {
     /// ranges of the row identity's columns, in key order
     Identity(Vec<KeyColumn>),
-    /// ranges of the table's pages, while its storage is `storage`
+    /// ranges of the pages of the table, or of the partition a chunk reads, while its storage is `storage`
     Pages { storage: String },
     /// the whole table, or partition, in one statement
     Table,
@@ -103,11 +103,14 @@ impl SplitBasis {
 
 /// How many pages a table or partition holds, and how many rows a count of its first pages found, which sizes its
 /// chunks of pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageCount {
     pub pages: u64,
     pub sampled_pages: u64,
     pub sampled_rows: u64,
+    /// the storage of the table, or of the partition, which its chunks record: a partition's own, so a change to
+    /// another partition leaves them valid
+    pub storage: String,
 }
 
 /// A partition of a table: one of the parts that already split its rows, which a snapshot splits apart.
@@ -206,20 +209,20 @@ pub async fn plan_snapshot<S: SnapshotSource>(
         false => partitions.into_iter().map(Some).collect(),
     };
     let key = basis.key();
-    let chunk = |partition: &Option<SnapshotPartition>, start, end| SnapshotChunk {
+    let chunk = |partition: &Option<SnapshotPartition>, split: ChunkSplit, start, end| SnapshotChunk {
         table: options.table.clone(),
         partition: partition.clone(),
         key: key.iter().map(|column| column.name.clone()).collect(),
         key_types: key.iter().map(|column| column.sql_type.clone()).collect(),
         start,
         end,
-        split: basis.chunk_split(),
+        split,
     };
     let mut chunks = Vec::new();
     for partition in &partitions {
         let partition_name = partition.as_ref().map(|partition| partition.name.as_str());
         match &basis {
-            SplitBasis::Table => chunks.push(chunk(partition, None, None)),
+            SplitBasis::Table => chunks.push(chunk(partition, basis.chunk_split(), None, None)),
             SplitBasis::Pages { .. } => {
                 let count = source.read_pages(&options.table, partition_name).await?;
                 // rows per page from the sampled pages, at least one page per chunk
@@ -234,6 +237,9 @@ pub async fn plan_snapshot<S: SnapshotSource>(
                     let done = end >= count.pages;
                     chunks.push(chunk(
                         partition,
+                        ChunkSplit::Pages {
+                            storage: count.storage.clone(),
+                        },
                         (start > 0).then(|| vec![Some(start.to_string())]),
                         (!done).then(|| vec![Some(end.to_string())]),
                     ));
@@ -256,7 +262,7 @@ pub async fn plan_snapshot<S: SnapshotSource>(
                         )
                         .await?;
                     let done = end.is_none();
-                    chunks.push(chunk(partition, start.take(), end.clone()));
+                    chunks.push(chunk(partition, basis.chunk_split(), start.take(), end.clone()));
                     if done {
                         break;
                     }
@@ -452,11 +458,12 @@ mod tests {
         }
 
         /// `rows` rows, two to a page, of which the first four pages were counted
-        async fn read_pages(&mut self, _: &TableRef, _: Option<&str>) -> Result<PageCount, Error> {
+        async fn read_pages(&mut self, _: &TableRef, partition: Option<&str>) -> Result<PageCount, Error> {
             Ok(PageCount {
                 pages: self.rows.div_ceil(2),
                 sampled_pages: 4,
                 sampled_rows: 8,
+                storage: partition.unwrap_or("16384").to_owned(),
             })
         }
     }
@@ -583,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn plans_ranges_of_pages_sized_by_the_rows_counted_on_the_first_pages() {
+    fn plans_ranges_of_pages_sized_by_the_rows_sampled() {
         let mut source = Keys::new(10);
         source.keyless = Some(SplitBasis::Pages {
             storage: "16384".to_owned(),
@@ -601,6 +608,22 @@ mod tests {
             ]
         );
         assert!(chunks.iter().all(|chunk| chunk.key.is_empty()));
+    }
+
+    #[test]
+    fn records_each_partition_s_own_storage_in_its_chunks_of_pages() {
+        let mut source = Keys::new(4);
+        source.keyless = Some(SplitBasis::Pages { storage: String::new() });
+        source.partitions = vec![partition("p0", "VALUES IN (1)"), partition("p1", "VALUES IN (2)")];
+
+        let chunks = plan(&mut source, 100).unwrap();
+
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.split.clone()).collect::<Vec<_>>(),
+            ["p0", "p1"].map(|storage| ChunkSplit::Pages {
+                storage: storage.to_owned()
+            })
+        );
     }
 
     #[test]

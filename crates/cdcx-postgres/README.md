@@ -18,13 +18,15 @@ table is read as a table without a key.
 A table with neither is read as rows without an identity: its batches mark no column, so the caller appends them,
 keeping duplicates as the table holds them. Postgres refuses an update or a delete of such a published table unless
 its replica identity is `FULL`, so under the default it only logs inserts; under `FULL` an update yields a delete of
-the whole old row before the new row. Its snapshot is split by ranges of its pages, sized by the rows on its first
-32 pages, and each chunk is read a range of pages at a time, each its own short transaction, by a TID range scan
-that reads no other page. A range covers about one batch of rows, and never more pages than `batch_bytes` fills,
-so memory stays bounded however sparse the pages before it. A row an update moves to another page while its chunk is read can be read twice or not
-at all; its change is in the stream either way. A rewrite of the table after planning (`VACUUM FULL`, `CLUSTER`,
-`TRUNCATE`, a column type change) fails its chunks, naming the storage they were planned on; plan the snapshot
-again.
+the whole old row before the new row. Its snapshot is split by ranges of its pages, sized by the rows on 32 pages
+spread across it, and each chunk is read a range of pages at a time, each its own short transaction, by a TID range
+scan that reads no other page. A range covers about one batch of rows, and never more pages than `batch_bytes`
+fills, so memory stays bounded however sparse the pages before it, except for large values stored apart from the
+row (TOAST), which a dense range can hold several times `batch_bytes` of. A row an update moves to another page
+while its chunk is read can be read twice or not at all; its change is in the stream either way. A rewrite of the
+table, or of a partition, after planning (`VACUUM FULL`, `CLUSTER`, `TRUNCATE`, a column type change) fails the
+chunks of what was rewritten, naming the storage they were planned on; plan the snapshot again. A partition added
+or rewritten leaves the chunks of the other partitions valid.
 
 A delete, and the delete an update that changes the row identity yields for the old key, carries the old row as
 Postgres sends it. Under the default replica identity, or `REPLICA IDENTITY USING INDEX`, that is the row identity:
