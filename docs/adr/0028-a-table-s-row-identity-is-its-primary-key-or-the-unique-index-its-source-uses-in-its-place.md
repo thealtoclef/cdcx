@@ -93,6 +93,10 @@ could merge distinct rows, while rows without one are all kept.
 - A keyless table with a qualifying unique index is read with no change at the source and no setting in cdcx.
 - Every table a source logs is read: a table without a key arrives as rows without an identity, and the caller
   appends them, keeping duplicates as the source holds them. No table is rejected for its key.
+- Delivery stays at-least-once, and without a key nothing removes a row delivered twice: a read resumed from a
+  stored position, or a snapshot chunk reading a row its change also carries, leaves both copies in an appended
+  table. Debezium and Flink CDC give no more for a table without a key. A caller that needs each row once takes a
+  new snapshot into an empty table.
 - The identity can change between reads, as a key is added, dropped or replaced; each batch carries the identity
   the source has then, and the caller, which keeps state, sees the change. Within one read, the rows before a
   change of the identity that cannot be undone carry none rather than the identity after it, and the read warns

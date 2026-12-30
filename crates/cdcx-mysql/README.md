@@ -17,13 +17,15 @@ without a primary key on, which the server lists in `SHOW INDEX` before any othe
 with the Arrow field metadata `cdcx.identity` set to `true`.
 
 A table with neither is read as rows without an identity: its batches mark no column, so the caller appends them,
-keeping duplicates as the table holds them. An update yields a delete of the whole old row, from the full row image,
-before the new row. Its snapshot is one chunk per partition, whatever its indexes: MySQL gives a row no address to
-range over, so the chunk is read in one statement whose rows stream into batches. The statement timeout does not
-apply to it, and while it runs it holds a read view and the table's metadata lock, so a DDL on the table waits for
-it. The server waits up to an hour for the caller to take the next batch, set on the streaming session only; a
-caller that pauses longer fails the chunk and reads it again. A caller that stops reading the chunk ends the
-statement on the server at once.
+keeping duplicates as the table holds them. Delivery is at-least-once, and with no key to merge on, a row delivered
+twice stays twice: a read resumed from a stored position, or a snapshot chunk reading a row its change also carries.
+A caller that needs each row once takes a new snapshot into an empty table. An update yields a delete of the whole
+old row, from the full row image, before the new row. Its snapshot is one chunk per partition, whatever its indexes:
+MySQL gives a row no address to range over, so the chunk is read in one statement whose rows stream into batches.
+The statement timeout does not apply to it, and while it runs it holds a read view and the table's metadata lock, so
+a DDL on the table waits for it. The server waits up to an hour for the caller to take the next batch, set on the
+streaming session only; a caller that pauses longer fails the chunk and reads it again. A caller that stops reading
+the chunk ends the statement on the server at once.
 
 ## Positions and replica reads
 
