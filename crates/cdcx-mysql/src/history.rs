@@ -245,7 +245,12 @@ fn undo_column_change(relation: &mut Relation, change: &ColumnChange, position: 
 /// distinct rows into one.
 fn undo_identity_change(relation: &mut Relation, change: &IdentityChange) {
     let unknown = match change {
-        IdentityChange::PrimaryKey => true,
+        IdentityChange::PrimaryKey => {
+            // a primary key added or dropped means the table had one on one side of the DDL, so its rows before
+            // lost an identity a caller may have merged on
+            relation.identity_unknown = true;
+            true
+        }
         IdentityChange::Unique(columns) => {
             let identity: Vec<&str> = relation
                 .key
@@ -257,19 +262,13 @@ fn undo_identity_change(relation: &mut Relation, change: &IdentityChange) {
         IdentityChange::IndexDropped => !relation.primary_key,
     };
     if unknown {
-        // a primary key added or dropped means the table had one on one side of the DDL, so its rows before lost
-        // an identity a caller may have merged on
-        if matches!(change, IdentityChange::PrimaryKey) {
-            relation.identity_unknown = true;
-        }
         forget_identity(relation);
     }
 }
 
 /// Reads the rows before a DDL without an identity, since which one they had is unknown. A table that has an
 /// identity in its later definition is marked, for a warning, as a caller merging its later rows must append these;
-/// so is one whose primary key the DDL dropped. A table that never had one is not. Undoing several DDLs keeps the
-/// mark.
+/// a table without one is not, as it may never have had one. Undoing several DDLs keeps the mark.
 fn forget_identity(relation: &mut Relation) {
     relation.identity_unknown |= !relation.key.is_empty();
     relation.key.clear();
