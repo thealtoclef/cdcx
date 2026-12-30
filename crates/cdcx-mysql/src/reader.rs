@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use cdcx_core::{
     AlteredValues, BatchSize, BatchStream, ChangeBatch, Error as CoreError, Failure, Operation, ReadTally, TableRef,
+    UnidentifiedRows,
 };
 use futures_util::StreamExt;
 use mysql_async::binlog::events::{
@@ -158,7 +159,7 @@ pub struct MysqlReader {
     /// values read other than as the source wrote them, for one warning per table, column and reason at the end
     altered: AlteredValues,
     /// rows of each table read without a row identity, since undoing a later DDL could not tell the one it had
-    unidentified: BTreeMap<TableRef, u64>,
+    unidentified: UnidentifiedRows,
 }
 
 /// Rebuilds each JSON value of an after image that a partial update wrote as edits, from the before image's
@@ -352,7 +353,7 @@ impl MysqlReader {
             tally: ReadTally::start(),
             statement_changes: (0, None),
             altered: AlteredValues::default(),
-            unidentified: BTreeMap::new(),
+            unidentified: UnidentifiedRows::default(),
         })
     }
 
@@ -774,15 +775,7 @@ impl MysqlReader {
             );
         }
         cdcx_core::warn_altered!(LOG_TARGET, self.altered);
-        for (table, count) in &self.unidentified {
-            tracing::warn!(
-                target: LOG_TARGET,
-                %table,
-                rows = count,
-                "Rows written before a DDL that changed the table's row identity were read without a row identity, \
-                 as which columns identified a row then is unknown; append them, or take a new snapshot of the table"
-            );
-        }
+        cdcx_core::warn_unidentified!(LOG_TARGET, self.unidentified);
         tracing::info!(
             target: LOG_TARGET,
             position = %self.resume(),
@@ -953,8 +946,8 @@ impl MysqlReader {
         position: u64,
         row: Vec<Option<Cell>>,
     ) -> Result<()> {
-        if relation.identity_unknown && operation != Operation::Truncate {
-            *self.unidentified.entry(table.clone()).or_default() += 1;
+        if relation.identity_unknown {
+            self.unidentified.count(table, operation);
         }
         // a changed table definition starts a new batch with the new schema
         if self

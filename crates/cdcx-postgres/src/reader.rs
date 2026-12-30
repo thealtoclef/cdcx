@@ -24,6 +24,7 @@ use super::table::{Relation, RowChange, TableBuffer, Tuple};
 use super::types::TypeCatalog;
 use cdcx_core::{
     AlteredValues, BatchSize, BatchStream, ChangeBatch, Failure, Operation, ReadTally, RelationMap, TableRef,
+    UnidentifiedRows,
 };
 
 use crate::{Error, LOG_TARGET, Result};
@@ -273,7 +274,7 @@ pub struct PostgresReader {
     /// per table, the deletes and key changes whose old key lacked the table's key, which the read passed over
     unkeyed: BTreeMap<TableRef, u64>,
     /// rows of each table read without a row identity, since the identity names a column its rows then lacked
-    unidentified: BTreeMap<TableRef, u64>,
+    unidentified: UnidentifiedRows,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -370,7 +371,7 @@ impl PostgresReader {
             tally: ReadTally::start(),
             altered: AlteredValues::default(),
             unkeyed: BTreeMap::new(),
-            unidentified: BTreeMap::new(),
+            unidentified: UnidentifiedRows::default(),
         })
     }
 
@@ -441,16 +442,7 @@ impl PostgresReader {
                          remove the rows they deleted"
                     );
                 }
-                for (table, count) in &self.unidentified {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        %table,
-                        rows = count,
-                        "Changes written before the table's row identity named a column they lack, as one renamed or \
-                         added to the key since, were read without a row identity, as which columns identified a row \
-                         then is unknown; append them, or take a new snapshot of the table"
-                    );
-                }
+                cdcx_core::warn_unidentified!(LOG_TARGET, self.unidentified);
                 tracing::info!(
                     target: LOG_TARGET,
                     slot = %self.options.slot,
@@ -688,8 +680,8 @@ impl PostgresReader {
             *self.unkeyed.entry(relation.table.clone()).or_default() += 1;
             return Ok(());
         }
-        if relation.identity_unknown() && operation != Operation::Truncate {
-            *self.unidentified.entry(relation.table.clone()).or_default() += 1;
+        if relation.identity_unknown() {
+            self.unidentified.count(&relation.table, operation);
         }
         let position = self.position;
         let buffer = &mut self

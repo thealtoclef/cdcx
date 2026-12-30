@@ -259,3 +259,21 @@ async fn warns_of_no_rows_without_an_identity_for_a_table_that_never_had_one() {
 
     assert_eq!(captured.warnings(), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn warns_of_rows_read_without_the_primary_key_a_later_ddl_dropped() {
+    let f = Fixture::new(&["CREATE TABLE dropped_key (id int PRIMARY KEY, code int)"]).await;
+    let start = f.position(PositionKind::File).await;
+    f.execute("INSERT INTO dropped_key VALUES (1, 10)").await;
+    f.execute("ALTER TABLE dropped_key DROP PRIMARY KEY").await;
+    let stop = f.position(PositionKind::File).await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["dropped_key"], start, stop)).await;
+
+    let warnings = captured.warnings();
+    assert!(
+        matches!(warnings.as_slice(), [line] if line.contains("table=test.dropped_key") && line.contains("rows=1")),
+        "{warnings:#?}"
+    );
+}
