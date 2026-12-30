@@ -26,6 +26,5 @@ up to the source's unit, and values outside the supported range are rejected bef
 - Neither limit is a wall-clock deadline for a plan or chunk made of several statements, or for opening a
   connection. In MySQL the statement limit does not apply to `SHOW` statements.
 - A caller that does not supply timeouts retains the source's existing behavior.
-- A MySQL statement that streams the rows of a table without a row identity, for a group of equal index values
-  larger than a page, the index's NULLs, or a table with no index, lasts as long as the caller's pace sets, so it
-  runs without the statement limit; the lock limit still applies.
+- A MySQL statement that streams the rows of a table without a row identity lasts as long as the caller's pace
+  sets, so it runs without the statement limit; the lock limit still applies.

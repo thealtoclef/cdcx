@@ -259,7 +259,6 @@ impl SnapshotSource for KeyRanges<'_> {
         key: &[KeyColumn],
         start: Option<&[Option<String>]>,
         rows: u64,
-        _: bool,
     ) -> Result<Option<Vec<Option<String>>>> {
         let names: Vec<String> = key.iter().map(|column| column.name.clone()).collect();
         let start = require_key_values(table, &names, start)?;

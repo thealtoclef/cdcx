@@ -200,3 +200,24 @@ async fn warns_once_per_column_of_zero_dates_read_as_null_without_their_values()
     );
     assert!(!warnings.iter().any(|line| line.contains("2024-07")), "{warnings:#?}");
 }
+
+#[tokio::test]
+async fn warns_of_zero_dates_in_the_old_row_an_update_of_a_table_without_a_key_deletes() {
+    let f = Fixture::new(&["CREATE TABLE heap_items (id int, day date)"]).await;
+    f.execute("SET SESSION sql_mode = ''; INSERT INTO heap_items VALUES (1, '0000-00-00')")
+        .await;
+    let start = f.position(PositionKind::File).await;
+    f.execute("UPDATE heap_items SET day = '2024-01-01' WHERE id = 1").await;
+    let stop = f.position(PositionKind::File).await;
+    let (captured, _guard) = Captured::start();
+
+    f.read_all(f.options(&["heap_items"], start, stop)).await;
+
+    // the update yields the old row's delete, whose zero date was read as null
+    let warnings = captured.warnings();
+    assert!(
+        matches!(warnings.as_slice(), [line] if line.contains("column=day ") && line.contains("count=1")
+            && line.contains("Zero dates")),
+        "{warnings:#?}"
+    );
+}

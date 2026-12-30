@@ -43,10 +43,10 @@ testcontainers = "0.29.2"
 mysql_async = { git = "https://github.com/blackbeam/mysql_async", rev = "f5fe460cc6cc29538077ca94261935ee077d069a", default-features = false, features = ["binlog", "default-rustls"] }
 # the protocol types mysql_async re-exports only in part, such as tagged GTIDs; the version mysql_async uses
 mysql_common = { version = "0.38.2", default-features = false, features = ["binlog"] }
-# finds the tables a DDL statement in the binlog changes; a fork, pinned to a commit, for the MySQL ALTER TABLE
-# operations upstream does not parse yet (partition maintenance, table options, CONVERT TO CHARACTER SET)
 # decodes binlog text written in a character set other than UTF-8 (latin1 and the other legacy ones MySQL keeps)
 encoding_rs = "0.8"
+# finds the tables a DDL statement in the binlog changes; a fork, pinned to a commit, for the MySQL ALTER TABLE
+# operations upstream does not parse yet (partition maintenance, table options, CONVERT TO CHARACTER SET)
 sqlparser = { git = "https://github.com/thealtoclef/datafusion-sqlparser-rs", rev = "422508bb145cab8e905751e528c055f44f681878" }
 testcontainers-modules = { version = "0.16", features = ["mysql", "postgres"] }
 # Google's official Spanner client (googleapis/google-cloud-rust), on rustls with aws-lc-rs as for the others; its

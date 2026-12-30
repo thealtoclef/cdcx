@@ -13,12 +13,10 @@ class SnapshotPartition(TypedDict):
 
 
 class ChunkSplit(TypedDict):
-    """What a chunk's bounds range over: the row identity's columns, the leading column of the index `index` in a
-    table without a row identity, the pages of a table without one while its storage is `storage`, or nothing, for
-    a table read as a whole."""
+    """What a chunk's bounds range over: the row identity's columns, the pages of a table without one while its
+    storage is `storage`, or nothing, for a table read as a whole."""
 
-    kind: Literal["identity", "index", "pages", "table"]
-    index: str | None
+    kind: Literal["identity", "pages", "table"]
     storage: str | None
 
 

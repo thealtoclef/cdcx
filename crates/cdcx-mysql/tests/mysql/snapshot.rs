@@ -162,60 +162,82 @@ async fn fails_to_plan_a_missing_table() {
 }
 
 #[tokio::test]
-async fn reads_every_row_once_across_chunks_of_an_index_s_values_in_a_table_without_a_row_identity() {
-    // values repeat, and a case-insensitive collation holds values that compare equal but differ as text
+async fn reads_a_table_without_a_row_identity_in_one_statement_whatever_its_indexes() {
+    // an index that does not identify a row splits nothing: MySQL gives a row no address to range over
     let f = Fixture::new(&[
         "CREATE TABLE heap (id int, grp varchar(8), KEY by_grp (grp))",
         &insert_series(
             "heap",
             1000,
-            "i, CASE WHEN i % 10 = 0 THEN NULL WHEN i % 2 = 0 THEN CONCAT('g', i % 7) ELSE CONCAT('G', i % 7) END",
+            "i, CASE WHEN i % 10 = 0 THEN NULL ELSE CONCAT('g', i % 7) END",
         ),
-        "INSERT INTO heap VALUES (1, 'G1')",
+        "INSERT INTO heap VALUES (1, 'g1')",
     ])
     .await;
 
     let chunks = f.plan("heap", 100).await;
-    // values below the first bound, NULLs and values above the last land in the open chunks
-    f.execute("INSERT INTO heap VALUES (1001, 'a'), (1002, NULL), (1003, 'z')")
-        .await;
-    let mut batches = Vec::new();
-    for chunk in chunks.clone() {
-        batches.extend(f.read_chunk(chunk, 7, MAX_BATCH_BYTES).await);
-    }
+    let batches = f.read_chunk(chunks[0].clone(), 7, MAX_BATCH_BYTES).await;
 
-    assert!(chunks.len() >= 5, "{chunks:?}");
-    assert!(chunks.iter().all(|chunk| chunk.key == ["grp"]
-        && chunk.split
-            == ChunkSplit::Index {
-                name: "by_grp".to_owned()
-            }));
-    assert_eq!(ids(&batches), [1].into_iter().chain(1..=1003).collect::<Vec<_>>());
+    assert_eq!(chunks.len(), 1);
+    assert!(
+        chunks[0].key.is_empty() && chunks[0].split == ChunkSplit::Table,
+        "{chunks:?}"
+    );
+    assert_eq!(ids(&batches), [1].into_iter().chain(1..=1000).collect::<Vec<_>>());
     assert!(batches.iter().all(|batch| batch.batch().num_rows() <= 7));
     assert!(batches.iter().all(|batch| identity(batch.batch()).is_empty()));
 }
 
 #[tokio::test]
-async fn pages_through_an_index_s_values_whole_groups_at_a_time_and_a_large_group_or_its_nulls_alone() {
-    // groups of three values that compare equal but differ as text, a group larger than a page, and more NULLs than
-    // a page holds, read in pages of ten rows
+async fn streams_a_table_without_a_row_identity_for_a_slow_caller_and_ends_its_statement_once_dropped() {
     let f = Fixture::new(&[
-        "CREATE TABLE grouped (id int, grp varchar(8), KEY by_grp (grp))",
-        &insert_series(
-            "grouped",
-            300,
-            "i, CASE WHEN i <= 30 THEN NULL WHEN i <= 80 THEN 'big' \
-             ELSE CONCAT(IF(i % 2 = 0, 'k', 'K'), LPAD(i DIV 3, 3, '0')) END",
-        ),
+        "CREATE TABLE big_heap (id int, body text)",
+        &insert_series("big_heap", 1000, "i, REPEAT('x', 1000)"),
     ])
     .await;
+    for _ in 0..6 {
+        f.execute("INSERT INTO big_heap SELECT id, body FROM big_heap").await;
+    }
+    let fetched = async || -> u64 {
+        f.query_column(
+            "SELECT COUNT_FETCH FROM performance_schema.table_io_waits_summary_by_table \
+             WHERE OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 'big_heap'",
+        )
+        .await[0]
+            .parse()
+            .unwrap()
+    };
+    let before = fetched().await;
+    let [chunk] = f.plan("big_heap", 1000).await.try_into().unwrap();
+    let options = SnapshotOptions {
+        chunk,
+        timeouts: Default::default(),
+        batch_rows: 10,
+        batch_bytes: MAX_BATCH_BYTES,
+    };
+    let mut snapshot = MysqlSnapshot::start(&f.connection, options).await.unwrap();
+    snapshot.next_batch().await.unwrap().unwrap();
 
-    let chunks = f.plan("grouped", 1000).await;
-    let batches = f.read_chunk(chunks[0].clone(), 10, MAX_BATCH_BYTES).await;
+    // a caller may take longer between batches than the server's default minute to send the next rows
+    let session = "SELECT v.VARIABLE_VALUE FROM performance_schema.variables_by_thread v \
+         JOIN performance_schema.threads t USING (THREAD_ID) \
+         WHERE v.VARIABLE_NAME = 'net_write_timeout' AND t.PROCESSLIST_INFO LIKE '%big_heap%' \
+         AND t.PROCESSLIST_INFO NOT LIKE '%variables_by_thread%'";
+    assert_eq!(f.query_column(session).await, ["3600"]);
 
-    assert_eq!(chunks.len(), 1);
-    assert_eq!(ids(&batches), (1..=300).collect::<Vec<_>>());
-    assert!(batches.iter().all(|batch| batch.batch().num_rows() <= 10));
+    drop(snapshot);
+    let running = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE '%big_heap%' \
+         AND INFO NOT LIKE '%PROCESSLIST%'";
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.query_column(running).await != ["0"] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("The dropped chunk's statement should end");
+    // the statement ended where the caller stopped, not after reading the rest of the table's 64,000 rows
+    let read = fetched().await - before;
+    assert!(read < 32_000, "{read}");
 }
 
 #[tokio::test]
@@ -242,27 +264,6 @@ async fn reads_a_table_without_a_row_identity_or_an_index_in_one_statement_per_p
     assert_eq!(batches.len(), 16);
     assert_eq!(ids(&batches), (1..=1000).collect::<Vec<_>>());
     assert_eq!(ids(&part_batches), (1..=30).collect::<Vec<_>>());
-}
-
-#[tokio::test]
-async fn fails_to_read_a_chunk_once_the_index_it_splits_by_is_dropped() {
-    let f = Fixture::new(&["CREATE TABLE reindexed (id int, KEY by_id (id))"]).await;
-    let [chunk] = f.plan("reindexed", 1000).await.try_into().unwrap();
-    f.execute("DROP INDEX by_id ON reindexed").await;
-
-    let options = SnapshotOptions {
-        chunk,
-        timeouts: Default::default(),
-        batch_rows: 10,
-        batch_bytes: MAX_BATCH_BYTES,
-    };
-    let err = MysqlSnapshot::start(&f.connection, options)
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-
-    assert!(err.contains("index by_id") && err.contains("whole table"), "{err}");
 }
 
 #[tokio::test]

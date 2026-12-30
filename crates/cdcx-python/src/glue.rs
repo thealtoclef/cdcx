@@ -102,22 +102,18 @@ pub(crate) struct Split {
     #[pyo3(item)]
     kind: String,
     #[pyo3(item)]
-    index: Option<String>,
-    #[pyo3(item)]
     storage: Option<String>,
 }
 
 impl From<ChunkSplit> for Split {
     fn from(split: ChunkSplit) -> Self {
-        let (kind, index, storage) = match split {
-            ChunkSplit::Identity => ("identity", None, None),
-            ChunkSplit::Index { name } => ("index", Some(name), None),
-            ChunkSplit::Pages { storage } => ("pages", None, Some(storage)),
-            ChunkSplit::Table => ("table", None, None),
+        let (kind, storage) = match split {
+            ChunkSplit::Identity => ("identity", None),
+            ChunkSplit::Pages { storage } => ("pages", Some(storage)),
+            ChunkSplit::Table => ("table", None),
         };
         Self {
             kind: kind.to_owned(),
-            index,
             storage,
         }
     }
@@ -127,14 +123,12 @@ impl TryFrom<Split> for ChunkSplit {
     type Error = PyErr;
 
     fn try_from(split: Split) -> PyResult<Self> {
-        match (split.kind.as_str(), split.index, split.storage) {
-            ("identity", None, None) => Ok(Self::Identity),
-            ("index", Some(name), None) => Ok(Self::Index { name }),
-            ("pages", None, Some(storage)) => Ok(Self::Pages { storage }),
-            ("table", None, None) => Ok(Self::Table),
-            (kind, index, storage) => Err(CdcxError::new_err(format!(
-                "Chunk split must be identity, index with its index, pages with its storage, or table, got {kind} \
-                 with index {index:?} and storage {storage:?}"
+        match (split.kind.as_str(), split.storage) {
+            ("identity", None) => Ok(Self::Identity),
+            ("pages", Some(storage)) => Ok(Self::Pages { storage }),
+            ("table", None) => Ok(Self::Table),
+            (kind, storage) => Err(CdcxError::new_err(format!(
+                "Chunk split must be identity, pages with its storage, or table, got {kind} with storage {storage:?}"
             ))),
         }
     }

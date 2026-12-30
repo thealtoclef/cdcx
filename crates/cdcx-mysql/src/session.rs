@@ -342,9 +342,9 @@ pub(crate) async fn read_relation(conn: &mut Conn, table: &TableRef) -> Result<R
     Ok(read_table(conn, table).await?.0)
 }
 
-/// A table's relation, and how its snapshot is split: by its row identity's columns in key order, or else by an
-/// index's leading column, each with its full type as the catalog writes it (`bigint unsigned`, `varchar(36)`),
-/// which a snapshot bound is written as a literal of, or else as a whole.
+/// A table's relation, and how its snapshot is split: by its row identity's columns in key order, each with its full
+/// type as the catalog writes it (`bigint unsigned`, `varchar(36)`), which a snapshot bound is written as a literal
+/// of, or else as a whole.
 pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Relation, SplitBasis)> {
     let query = format!(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_SET_NAME, NUMERIC_PRECISION, NUMERIC_SCALE, EXTRA \
@@ -410,10 +410,6 @@ pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Rel
             let split = SplitBasis::Identity(key.iter().map(|&index| key_column(index)).collect());
             (key, primary_key, split)
         }
-        Identity::Index { name, column } => {
-            let column = key_column(position(&column)?);
-            (Vec::new(), false, SplitBasis::Index { name, column })
-        }
         Identity::None => (Vec::new(), false, SplitBasis::Table),
     };
     let relation = Relation {
@@ -425,13 +421,11 @@ pub(crate) async fn read_table(conn: &mut Conn, table: &TableRef) -> Result<(Rel
     Ok((relation, split))
 }
 
-/// What identifies a table's rows, or what else splits its snapshot.
+/// What identifies a table's rows.
 enum Identity {
     /// the row identity's columns, in key order, and whether they are the primary key's
     Key { columns: Vec<String>, primary_key: bool },
-    /// no row identity, but an index whose leading column ranges of rows can be read by
-    Index { name: String, column: String },
-    /// neither
+    /// nothing: the table is read as rows without an identity
     None,
 }
 
@@ -482,14 +476,12 @@ async fn discover_schema(conn: &mut Conn, schema: &str) -> Result<Vec<Discovered
 /// first unique index whose columns are all NOT NULL, whole and stored, which InnoDB clusters a table without a
 /// primary key on, and which the server then treats as its primary key; InnoDB never clusters on a virtual
 /// generated column. `SHOW INDEX` lists the indexes in the server's order, which puts the primary key first, then
-/// such unique indexes in their order in the table's definition. A table without one has its first visible B-tree
-/// index whose leading column is a whole column read in ranges of that column instead, if it has one.
+/// such unique indexes in their order in the table's definition.
 async fn read_identity(conn: &mut Conn, table: &TableRef, virtual_columns: &HashSet<String>) -> Result<Identity> {
     let query = format!("SHOW INDEX FROM {}", quote_table_name(table));
     let rows = query_rows(conn, &query).await?;
     // each index's columns, in the order the server lists them, with whether each can identify a row
     let mut indexes: Vec<(String, Vec<(String, bool)>)> = Vec::new();
-    let mut ranged = None;
     for row in &rows {
         let index = required(row, 2, &query)?;
         let unique = required(row, 1, &query)? == "0";
@@ -498,15 +490,6 @@ async fn read_identity(conn: &mut Conn, table: &TableRef, virtual_columns: &Hash
         let not_null = required(row, 9, &query)?.is_empty();
         let whole = text(row, 7, &query)?.is_none() && text(row, 14, &query)?.is_none();
         let stored = column.as_ref().is_some_and(|column| !virtual_columns.contains(column));
-        // a range of a full-text or spatial index's values is no range of rows, and an invisible index cannot be
-        // named in a query
-        let rangeable = required(row, 3, &query)? == "1"
-            && required(row, 10, &query)? == "BTREE"
-            && required(row, 13, &query)? == "YES"
-            && whole;
-        if let (true, None, Some(column)) = (rangeable, &ranged, &column) {
-            ranged = Some((index.clone(), column.clone()));
-        }
         let column = (
             column.unwrap_or_default(),
             identifies_row(&index, unique, not_null, whole, stored),
@@ -519,13 +502,12 @@ async fn read_identity(conn: &mut Conn, table: &TableRef, virtual_columns: &Hash
     let key = indexes
         .into_iter()
         .find(|(_, columns)| columns.iter().all(|(_, identifies)| *identifies));
-    Ok(match (key, ranged) {
-        (Some((index, columns)), _) => Identity::Key {
+    Ok(match key {
+        Some((index, columns)) => Identity::Key {
             columns: columns.into_iter().map(|(name, _)| name).collect(),
             primary_key: index == "PRIMARY",
         },
-        (None, Some((name, column))) => Identity::Index { name, column },
-        (None, None) => Identity::None,
+        None => Identity::None,
     })
 }
 

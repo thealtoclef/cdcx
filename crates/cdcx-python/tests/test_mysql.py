@@ -111,8 +111,7 @@ def test_snapshots_a_table_without_a_row_identity_through_json_stored_chunks(my:
         for i in batch.to_pydict()["id"]
     ]
 
-    assert {chunk["split"]["kind"] for chunk in chunks} == {"index"}
-    assert chunks[0]["split"] == {"kind": "index", "index": "by_grp", "storage": None}
+    assert [chunk["split"] for chunk in chunks] == [{"kind": "table", "storage": None}]
     assert sorted(ids) == [1, 2, 3, 4, 4]
 
 

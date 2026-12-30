@@ -841,25 +841,26 @@ impl MysqlReader {
             if let Some(after) = &mut after {
                 apply_partial_json(before.as_ref(), after);
             }
-            // the row image the change yields: an update's after image, a delete's before image
-            if let Some(DecodedRow { altered, .. }) = after.as_ref().or(before.as_ref()) {
-                for &(index, why) in altered {
-                    self.altered.count(&table, &relation.columns[index].name, why.reason());
-                }
-            }
-            let before = before.map(|row| row.cells);
-            let after = after.map(|row| row.cells);
+            // each row image the change yields counts its altered values: an update's after image, and its before
+            // image too when it moves the row, and a delete's before image
+            let mut yielded = Vec::with_capacity(2);
             match (before, after) {
-                (None, Some(after)) => changes.push((Operation::Insert, after)),
-                (Some(before), None) => changes.push((Operation::Delete, before)),
+                (None, Some(after)) => yielded.push((Operation::Insert, after)),
+                (Some(before), None) => yielded.push((Operation::Delete, before)),
                 (Some(before), Some(after)) => {
                     // a changed key moves the row: the old key is gone; without a key, the old row is gone
-                    if relation.moves_row(&before, &after) {
-                        changes.push((Operation::Delete, before));
+                    if relation.moves_row(&before.cells, &after.cells) {
+                        yielded.push((Operation::Delete, before));
                     }
-                    changes.push((Operation::Update, after));
+                    yielded.push((Operation::Update, after));
                 }
                 (None, None) => {}
+            }
+            for (operation, row) in yielded {
+                for &(index, why) in &row.altered {
+                    self.altered.count(&table, &relation.columns[index].name, why.reason());
+                }
+                changes.push((operation, row.cells));
             }
         }
         if let Some(xa) = &mut self.xa {

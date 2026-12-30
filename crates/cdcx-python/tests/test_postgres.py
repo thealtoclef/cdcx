@@ -25,7 +25,7 @@ def make_source(*, pg: Postgres, name: str) -> None:
     pg.sql(f"SELECT pg_create_logical_replication_slot('slot_{name}', 'pgoutput')")
 
 
-IDENTITY_SPLIT: ChunkSplit = {"kind": "identity", "index": None, "storage": None}
+IDENTITY_SPLIT: ChunkSplit = {"kind": "identity", "storage": None}
 
 
 def reached(pg: Postgres) -> dict[str, Any]:

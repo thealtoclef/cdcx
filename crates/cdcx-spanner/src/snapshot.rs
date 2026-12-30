@@ -84,7 +84,6 @@ impl SnapshotSource for Planner {
         key: &[KeyColumn],
         start: Option<&[Option<String>]>,
         rows: u64,
-        _: bool,
     ) -> Result<Option<Vec<Option<String>>>> {
         let key = KeyTypes::parse(table, key)?;
         let mut filter = RangeFilter::default();

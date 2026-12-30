@@ -2,8 +2,8 @@
 //!
 //! A snapshot is split into chunks by ranges of the table's row identity: its primary key, or the unique index its
 //! source uses in its place, its key for short. A table without one is split by what its source offers instead
-//! ([`SplitBasis`]): ranges of an index's leading column, ranges of its pages, or, with nothing to split it by,
-//! one statement over the whole table. Planning steps through the key's index
+//! ([`SplitBasis`]): ranges of its pages, or, with nothing to split it by, one statement over the whole table.
+//! Planning steps through the key's index
 //! one chunk at a time, so each query reads at most one chunk's index entries, and each chunk is read later in
 //! its own short transaction: nothing is held on the source between queries. A chunk is a plain value; the caller
 //! reads chunks in any order, on any number of connections, keeps which are done, and merges rows on the primary
@@ -62,10 +62,6 @@ impl SnapshotChunk {
 pub enum ChunkSplit {
     /// the row identity's columns, which `key` names
     Identity,
-    /// the leading column of the index `name`, which `key` names, in a table without a row identity: its values
-    /// repeat, so a bound is a value whose rows all belong to the chunk it starts, and the chunk open at its start
-    /// reads the column's NULLs too
-    Index { name: String },
     /// the pages of a table without a row identity, as page numbers, while its storage is `storage`: a table
     /// rewritten since (`VACUUM FULL`, `CLUSTER`) holds its rows on other pages
     Pages { storage: String },
@@ -78,8 +74,6 @@ pub enum ChunkSplit {
 pub enum SplitBasis {
     /// ranges of the row identity's columns, in key order
     Identity(Vec<KeyColumn>),
-    /// ranges of the leading column of an index that does not identify a row
-    Index { name: String, column: KeyColumn },
     /// ranges of the table's pages, while its storage is `storage`
     Pages { storage: String },
     /// the whole table, or partition, in one statement
@@ -91,7 +85,6 @@ impl SplitBasis {
     fn chunk_split(&self) -> ChunkSplit {
         match self {
             Self::Identity(_) => ChunkSplit::Identity,
-            Self::Index { name, .. } => ChunkSplit::Index { name: name.clone() },
             Self::Pages { storage } => ChunkSplit::Pages {
                 storage: storage.clone(),
             },
@@ -103,7 +96,6 @@ impl SplitBasis {
     pub fn key(&self) -> &[KeyColumn] {
         match self {
             Self::Identity(key) => key,
-            Self::Index { column, .. } => std::slice::from_ref(column),
             Self::Pages { .. } | Self::Table => &[],
         }
     }
@@ -167,9 +159,7 @@ pub trait SnapshotSource {
     ) -> impl Future<Output = Result<Vec<SnapshotPartition>, Self::Error>> + Send;
 
     /// The key `rows` rows after `start` in key order, `start` included, each value in text form or `None` for
-    /// NULL, within `partition` when the table has partitions; `None` when fewer remain. When `distinct`, the key
-    /// is an index's leading column whose values repeat, and the bound is greater than `start`: the first value
-    /// after the one `rows` rows on, when that one is `start` itself.
+    /// NULL, within `partition` when the table has partitions; `None` when fewer remain.
     fn read_bound(
         &mut self,
         table: &TableRef,
@@ -177,7 +167,6 @@ pub trait SnapshotSource {
         key: &[KeyColumn],
         start: Option<&[Option<String>]>,
         rows: u64,
-        distinct: bool,
     ) -> impl Future<Output = Result<Option<Vec<Option<String>>>, Self::Error>> + Send;
 
     /// The pages of the table, or of `partition`, for a source that splits a table without a row identity by its
@@ -254,8 +243,7 @@ pub async fn plan_snapshot<S: SnapshotSource>(
                     start = end;
                 }
             }
-            SplitBasis::Identity(_) | SplitBasis::Index { .. } => {
-                let distinct = matches!(basis, SplitBasis::Index { .. });
+            SplitBasis::Identity(_) => {
                 let mut start: Option<Vec<Option<String>>> = None;
                 loop {
                     let end = source
@@ -265,7 +253,6 @@ pub async fn plan_snapshot<S: SnapshotSource>(
                             key,
                             start.as_deref(),
                             options.chunk_rows,
-                            distinct,
                         )
                         .await?;
                     let done = end.is_none();
@@ -334,7 +321,6 @@ pub fn require_page_bound(table: &TableRef, bound: Option<&[Option<String>]>) ->
 pub fn check_chunk_split(chunk: &SnapshotChunk, current: &SplitBasis) -> Result<(), Error> {
     let describe = |split: &ChunkSplit, key: Vec<String>| match split {
         ChunkSplit::Identity => key.join(", "),
-        ChunkSplit::Index { name } => format!("index {name} on {}", key.join(", ")),
         ChunkSplit::Pages { storage } => format!("pages of storage {storage}"),
         ChunkSplit::Table => "the whole table".to_owned(),
     };
@@ -418,8 +404,6 @@ mod tests {
         key: Vec<KeyColumn>,
         /// what a table without a row identity splits by; `None` splits by `key`
         keyless: Option<SplitBasis>,
-        /// whether each bound read asked for distinct values
-        distinct: Vec<bool>,
         /// partitions that each hold the keys 1 to `rows`; none for a table that is not partitioned
         partitions: Vec<SnapshotPartition>,
     }
@@ -434,7 +418,6 @@ mod tests {
                 }],
                 partitions: Vec::new(),
                 keyless: None,
-                distinct: Vec::new(),
             }
         }
     }
@@ -460,10 +443,8 @@ mod tests {
             _: &[KeyColumn],
             start: Option<&[Option<String>]>,
             rows: u64,
-            distinct: bool,
         ) -> Result<Option<Vec<Option<String>>>, Error> {
             assert_eq!(partition.is_some(), !self.partitions.is_empty());
-            self.distinct.push(distinct);
             let start: u64 = start.map_or(1, |start| start[0].as_deref().unwrap().parse().unwrap());
 
             let bound = start + rows;
@@ -599,28 +580,6 @@ mod tests {
     fn plans_one_chunk_for_an_empty_table_and_rejects_zero_rows() {
         assert_eq!(bounds(&plan(&mut Keys::new(0), 10).unwrap()), [(None, None)]);
         assert!(matches!(plan(&mut Keys::new(5), 0), Err(Error::InvalidChunkRows)));
-    }
-
-    #[test]
-    fn plans_ranges_of_an_index_s_distinct_values_for_a_table_without_a_row_identity() {
-        let mut source = Keys::new(5);
-        source.keyless = Some(SplitBasis::Index {
-            name: "by_day".to_owned(),
-            column: KeyColumn {
-                name: "day".to_owned(),
-                sql_type: "date".to_owned(),
-            },
-        });
-
-        let chunks = plan(&mut source, 2).unwrap();
-
-        assert_eq!(bounds(&chunks).len(), 3);
-        assert!(source.distinct.iter().all(|&distinct| distinct));
-        assert!(chunks.iter().all(|chunk| chunk.key == ["day"]
-            && chunk.split
-                == ChunkSplit::Index {
-                    name: "by_day".to_owned()
-                }));
     }
 
     #[test]
